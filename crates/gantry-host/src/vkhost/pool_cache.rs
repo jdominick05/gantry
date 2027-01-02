@@ -217,6 +217,26 @@ impl<P, B> Pool<P, B> {
             && self.spares.len() + self.finished.len() == self.buffers
             && self.finished.iter().all(|&(value, _)| value <= completed)
     }
+
+    /// Whether this pool already holds a reset spare buffer below both the
+    /// drain and discard thresholds, so it can be reused without querying GPU
+    /// completion, resetting, or allocating.
+    fn has_ready_spare(&self, limits: &PoolCacheLimits) -> bool {
+        !self.spares.is_empty()
+            && self.recorded < limits.drain_bytes
+            && self.recorded < limits.discard_bytes
+    }
+}
+
+/// Result of attempting to acquire a pool using only a cached completion value.
+enum TakeAttempt<P, B> {
+    Taken(Taken<P, B>),
+    /// Device is lost, or no idle pool exists and no draining pool for this key
+    /// can settle.
+    CreateNew,
+    /// A fresh completion query (run outside the lock) may settle a draining
+    /// pool or let an idle pool reset.
+    NeedCompleted,
 }
 
 /// What the next owner of an idle pool does with it first.
@@ -259,15 +279,31 @@ impl<P: Copy, B: Copy> Set<P, B> {
         }
     }
 
-    /// Take the idle pool of `key` given back last, resetting it when all of
-    /// its buffers are complete and either no spare is left or its cumulative
-    /// charge reached the drain/discard threshold.
-    fn take(&mut self, key: PoolKey, completed: u64) -> Option<Taken<P, B>> {
-        if self.lost {
-            return None;
+    /// Choose an idle pool index from `ids`: keep LIFO locality when the top
+    /// pool already holds a ready spare; otherwise prefer any pool with a ready
+    /// spare (most recently returned first), then any pool that is already
+    /// resettable at `completed`, falling back to LIFO.
+    fn pick_idle_index(&self, ids: &[PoolId], completed: u64) -> Option<usize> {
+        let last = ids.len().checked_sub(1)?;
+        if self.pools[&ids[last]].has_ready_spare(&self.limits) {
+            return Some(last);
         }
-        self.settle_drained(completed);
-        let id = self.idle.get_mut(&key)?.pop()?;
+        if let Some(index) = ids[..last]
+            .iter()
+            .rposition(|id| self.pools[id].has_ready_spare(&self.limits))
+        {
+            return Some(index);
+        }
+        if let Some(index) = ids.iter().rposition(|id| {
+            let pool = &self.pools[id];
+            !pool.finished.is_empty() && pool.is_done(completed)
+        }) {
+            return Some(index);
+        }
+        Some(last)
+    }
+
+    fn finish_take(&mut self, id: PoolId, key: PoolKey, completed: u64) -> Taken<P, B> {
         let pool = self.pools.get_mut(&id).expect("an idle pool is in the set");
         // The host takes its own pools while it holds locks, so their reset
         // gives nothing back; they record barriers only.
@@ -295,12 +331,87 @@ impl<P: Copy, B: Copy> Set<P, B> {
         let raw = pool.raw;
         self.reused += 1;
         self.note_taken(key);
-        Some(Taken {
+        Taken {
             id,
             raw,
             reused,
             reset,
-        })
+        }
+    }
+
+    /// Try to acquire a pool for `key` using only `cached_completed` (no driver
+    /// query). Prefers any idle pool with a ready spare below drain/discard
+    /// thresholds even if pools are draining, and requests a fresh completion
+    /// query only when it could settle a draining pool for `key` or allow an
+    /// idle pool for `key` to reset.
+    fn try_take_fast(&mut self, key: PoolKey, cached_completed: u64) -> TakeAttempt<P, B> {
+        if self.lost {
+            return TakeAttempt::CreateNew;
+        }
+        self.settle_drained(cached_completed);
+        let ready_idx = self.idle.get(&key).and_then(|ids| {
+            let last = ids.len().checked_sub(1)?;
+            if self.pools[&ids[last]].has_ready_spare(&self.limits) {
+                Some(last)
+            } else {
+                ids[..last]
+                    .iter()
+                    .rposition(|id| self.pools[id].has_ready_spare(&self.limits))
+            }
+        });
+        if let Some(index) = ready_idx {
+            let id = self
+                .idle
+                .get_mut(&key)
+                .expect("idle bucket exists")
+                .remove(index);
+            return TakeAttempt::Taken(self.finish_take(id, key, cached_completed));
+        }
+        if self.draining.iter().any(|id| self.pools[id].key == key) {
+            return TakeAttempt::NeedCompleted;
+        }
+        let Some(ids) = self.idle.get(&key).filter(|ids| !ids.is_empty()) else {
+            return TakeAttempt::CreateNew;
+        };
+        if let Some(index) = ids.iter().rposition(|id| {
+            let pool = &self.pools[id];
+            !pool.finished.is_empty() && pool.is_done(cached_completed)
+        }) {
+            let id = self
+                .idle
+                .get_mut(&key)
+                .expect("idle bucket exists")
+                .remove(index);
+            return TakeAttempt::Taken(self.finish_take(id, key, cached_completed));
+        }
+        let could_reset = ids.iter().any(|id| {
+            let pool = &self.pools[id];
+            !pool.finished.is_empty() && pool.spares.len() + pool.finished.len() == pool.buffers
+        });
+        if could_reset {
+            return TakeAttempt::NeedCompleted;
+        }
+        let id = self
+            .idle
+            .get_mut(&key)
+            .expect("idle bucket exists")
+            .pop()
+            .expect("idle bucket non-empty");
+        TakeAttempt::Taken(self.finish_take(id, key, cached_completed))
+    }
+
+    /// Take an idle pool of `key`, preferring ready spares and resettable
+    /// pools, resetting when all of its buffers are complete and either no
+    /// spare is left or its cumulative charge reached the drain/discard
+    /// threshold.
+    fn take(&mut self, key: PoolKey, completed: u64) -> Option<Taken<P, B>> {
+        if self.lost {
+            return None;
+        }
+        self.settle_drained(completed);
+        let index = self.pick_idle_index(self.idle.get(&key)?, completed)?;
+        let id = self.idle.get_mut(&key)?.remove(index);
+        Some(self.finish_take(id, key, completed))
     }
 
     fn add(&mut self, key: PoolKey, raw: P) -> PoolId {
@@ -444,22 +555,38 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     }
 
     /// An idle pool of `key`, or a new one, and a buffer of it (reused or newly
-    /// allocated) in the initial state. `completed` is a host-timeline value
-    /// the GPU has reached.
-    pub(crate) fn acquire<D>(
+    /// allocated) in the initial state. `cached_completed` is the last known
+    /// completed host-timeline value; `completed_now` is invoked only outside
+    /// the pool lock when a fresh value could settle a draining pool for `key`
+    /// or let an idle pool for `key` reset.
+    pub(crate) fn acquire_with<D, F>(
         &self,
         device: &D,
         key: PoolKey,
-        completed: u64,
+        cached_completed: u64,
+        mut completed_now: F,
     ) -> Result<Lease<P, B>, D::Error>
     where
         D: PoolDevice<Pool = P, Buffer = B>,
+        F: FnMut() -> u64,
     {
-        let taken = {
+        let attempt = {
             let mut set = self.lock();
-            let taken = set.take(key, completed);
+            let attempt = set.try_take_fast(key, cached_completed);
             self.publish_waiting(&set);
-            taken
+            attempt
+        };
+        let taken = match attempt {
+            TakeAttempt::Taken(taken) => Some(taken),
+            TakeAttempt::CreateNew => None,
+            TakeAttempt::NeedCompleted => {
+                // Always query completion outside `self.set`.
+                let completed = completed_now();
+                let mut set = self.lock();
+                let taken = set.take(key, completed);
+                self.publish_waiting(&set);
+                taken
+            }
         };
         let (id, pool, ready, reused) = match taken {
             Some(taken) => {
@@ -501,6 +628,22 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
                 Err(error)
             }
         }
+    }
+
+    /// An idle pool of `key`, or a new one, and a buffer of it (reused or newly
+    /// allocated) in the initial state. `completed` is a host-timeline value
+    /// the GPU has reached.
+    #[cfg(test)]
+    pub(crate) fn acquire<D>(
+        &self,
+        device: &D,
+        key: PoolKey,
+        completed: u64,
+    ) -> Result<Lease<P, B>, D::Error>
+    where
+        D: PoolDevice<Pool = P, Buffer = B>,
+    {
+        self.acquire_with(device, key, completed, || completed)
     }
 
     /// The caller records into the pool no more. `recorded` estimates the

@@ -122,17 +122,24 @@ impl VkHost {
     /// and a primary buffer of it (reused or newly allocated), the caller's
     /// until [`Self::finish_vk_list`].
     pub(super) fn acquire_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
-        // What the GPU has finished says which pools can be reset and reused.
-        let completed = self.completed_now();
+        // Prefer a ready spare under the cached completion value before
+        // querying the driver timeline semaphore.
+        let cached = self.last_completed.load(Ordering::Acquire);
+        let queried = std::cell::Cell::new(None);
         let lease = self
             .command_pools
-            .acquire(&*self.context.device, key, completed)
+            .acquire_with(&*self.context.device, key, cached, || {
+                let fresh = self.completed_now();
+                queried.set(Some(fresh));
+                fresh
+            })
             .map_err(|(operation, err)| {
                 let error = self.map_vk_error(operation, err);
                 // The pool that could not allocate is handed out no more. The
                 // host takes its own under `submission`, where nothing is
                 // destroyed, so that one goes with the next submit.
                 if !matches!(key, PoolKey::Internal { .. }) {
+                    let completed = queried.get().unwrap_or_else(|| self.completed_now());
                     self.reclaim_due_command_pools(completed);
                 }
                 error
