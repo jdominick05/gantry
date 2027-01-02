@@ -225,6 +225,7 @@ use record_draw::IndirectDraw;
 use rect_list::{rect_list_gs_cache_stats, RectListGsCache};
 use roots::{BoundPipeline, Roots, SetSlot};
 use shaders::{GraphicsCaps, SubgroupCaps};
+use staging_pool::{StagingBufferPool, StagingPoolLimits};
 use submit_gate::SubmitBufferGate;
 use swapchain::Swapchains;
 pub(crate) use tables::BufferTable;
@@ -270,6 +271,7 @@ mod scrub;
 mod shaders;
 mod slots;
 mod sparse;
+mod staging_pool;
 mod submit_gate;
 mod swapchain;
 mod tables;
@@ -356,8 +358,8 @@ struct VkListEntry {
     list: List<VkList>,
     /// (RFC 0011 section 6.7) Staging buffers of cross-path copies or
     /// GPU-counted indirect dispatches recorded since this list's last begin:
-    /// nothing has run them yet, so a begin, reset or destroy frees them at
-    /// once, and a submission moves them to `Submission::staging_retired`.
+    /// nothing has run them yet, so a begin, reset or destroy recycles them
+    /// immediately, and a submission retires them into `staging_pool`.
     staging: Vec<Buffer>,
     /// Tombstone set under this entry's mutex by `destroy_command_list` so a
     /// concurrent recorder that cloned the `Arc` before removal returns
@@ -551,8 +553,8 @@ pub struct VkHost {
     /// 7. `buffers`
     /// 8. `textures`
     /// 9. `texture_set` / `clamp_dispatch` / `rect_list_gs_cache` /
-    ///    `pipeline_layouts` / `command_pools` (leaf locks; `command_pools`
-    ///    never makes Vulkan calls while held)
+    ///    `pipeline_layouts` / `command_pools` / `staging_pool` (leaf locks;
+    ///    `command_pools` and `staging_pool` never make Vulkan calls while held)
     /// Immutable handle to `Submission::timeline`'s semaphore (destroyed in `Drop`),
     /// allowing lock-free `vkGetSemaphoreCounterValue` queries without taking `submission`.
     timeline_semaphore: vk::Semaphore,
@@ -587,10 +589,13 @@ pub struct VkHost {
     /// The command pools lists record into (Level 9 leaf lock; no Vulkan
     /// calls while held).
     command_pools: SharedPools<vk::CommandPool, vk::CommandBuffer>,
+    /// Recycled `DEVICE_LOCAL` transient staging/indirect-clamp buffers (Level
+    /// 9 leaf lock; no Vulkan calls while held).
+    staging_pool: StagingBufferPool<Buffer>,
     /// Lower bound on timeline values in non-pool retired queues
-    /// (`submission.commands`, `staging_retired`, `views_retired`, `roots`,
-    /// `heaps`, `queries`, `textures`, `texture_set`), `u64::MAX` when empty,
-    /// allowing `submit` to skip re-acquiring `submission` when nothing is due.
+    /// (`submission.commands`, `views_retired`, `roots`, `heaps`, `queries`,
+    /// `textures`, `texture_set`), `u64::MAX` when empty, allowing `submit` to
+    /// skip re-acquiring `submission` when nothing is due.
     other_retired_min: AtomicU64,
     roots: RwLock<Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLock<Heaps<Buffer>>,
@@ -710,8 +715,8 @@ struct VkList {
 ///   texture barriers strictly before any submission, idle wait, or texture
 ///   destroy that depends on them;
 /// - non-pool deferred release queues (`commands` for retired fences,
-///   `staging_retired`, `views_retired`, and coordination with resource-table
-///   retirements during `release_due` / `destroy_*`).
+///   `views_retired`, and coordination with resource-table retirements during
+///   `release_due` / `destroy_*`).
 ///
 /// Command list lookups, per-list locking, list state and resource liveness
 /// checks, submit-array construction, fence counter pre-queries, `mark_submitted`,
@@ -723,10 +728,6 @@ struct Submission {
     /// yet. Each is in the texture table with a `u64::MAX` `ready`, and
     /// [`VkHost::flush_transitions`] submits all of them at once.
     pending_transitions: Vec<PendingTransition>,
-    /// Staging buffers of submitted lists with the host-timeline value that
-    /// completes their last use; released like the host's other per-list
-    /// objects.
-    staging_retired: Vec<(u64, Buffer)>,
     /// Views of destroyed textures or views whose Vulkan image views must
     /// outlive every submission made before their destruction.
     views_retired: Vec<(u64, VkView)>,
@@ -1111,7 +1112,6 @@ impl VkHost {
             submission: Mutex::new(Submission {
                 commands: Commands::new(),
                 pending_transitions: Vec::new(),
-                staging_retired: Vec::new(),
                 views_retired: Vec::new(),
                 swapchains_retired: Vec::new(),
                 timeline,
@@ -1121,6 +1121,7 @@ impl VkHost {
             queue_lock,
             lists: RwLock::new(Registry::new()),
             command_pools: SharedPools::new(pool_limits),
+            staging_pool: StagingBufferPool::new(StagingPoolLimits::default()),
             other_retired_min: AtomicU64::new(u64::MAX),
             roots: RwLock::new(Roots::new()),
             heaps: RwLock::new(Heaps::new()),

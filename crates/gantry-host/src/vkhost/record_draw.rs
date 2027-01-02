@@ -30,7 +30,6 @@ use super::tables::BufferTable;
 use super::textures::{a8_path, TextureTable};
 use super::{lock_list_live, SignaturePayload, VkHost, VkList, VkTexture, VkView};
 use crate::command::check_indexed_draw;
-use crate::resources::MemoryKind;
 use crate::sync::barrier as memory_barrier;
 
 /// Ensure `side`'s root shadow owns the command buffer's live Vulkan push
@@ -1168,11 +1167,7 @@ impl VkHost {
         if let Some(count_addr) = plan.count_address {
             let scratch_bytes =
                 u64::from(plan.count) * u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
-            let scratch = match self.allocator.create_staging_buffer(
-                scratch_bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
-                MemoryKind::Device,
-            ) {
+            let scratch = match self.acquire_staging(scratch_bytes) {
                 Ok(buf) => buf,
                 Err(error) => {
                     drop(buffers_guard);
@@ -1203,7 +1198,8 @@ impl VkHost {
                         drop(roots_guard);
                         drop(entry);
                         let err = self.note_gpu_error("dispatch_indirect_ex", error);
-                        self.allocator.destroy_buffer(scratch);
+                        self.staging_pool
+                            .recycle_unsubmitted(&self.allocator, [scratch]);
                         return Err(err);
                     }
                 }
