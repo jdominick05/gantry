@@ -1843,6 +1843,8 @@ pub(crate) struct TextureTable<I, V> {
     /// Textures destroyed while their initial transition may still run, with
     /// that submission's host-timeline value.
     retired: Vec<(u64, I)>,
+    /// Monotonic counter incremented whenever a texture or view is removed.
+    destroy_epoch: u64,
 }
 
 pub(crate) struct Texture<I> {
@@ -1873,7 +1875,13 @@ impl<I, V> TextureTable<I, V> {
             textures: Registry::new(),
             views: Registry::new(),
             retired: Vec::new(),
+            destroy_epoch: 0,
         }
+    }
+
+    /// Monotonic counter incremented whenever a texture or view is removed.
+    pub(crate) fn destroy_epoch(&self) -> u64 {
+        self.destroy_epoch
     }
 
     pub(crate) fn insert(&mut self, desc: TextureDesc, payload: I, ready: u64) -> TextureId {
@@ -1959,6 +1967,7 @@ impl<I, V> TextureTable<I, V> {
 
     pub(crate) fn destroy_view(&mut self, view: TextureViewId) -> Option<V> {
         let removed = self.views.remove(view)?;
+        self.destroy_epoch = self.destroy_epoch.wrapping_add(1);
         if let Ok(texture) = self.textures.get_mut(removed.desc.texture) {
             texture.views.retain(|&over| over != view);
         }
@@ -2047,6 +2056,7 @@ impl<I, V> TextureTable<I, V> {
     /// Take `texture` and the views over it out of the table.
     fn remove(&mut self, texture: TextureId) -> Option<(Texture<I>, Vec<V>)> {
         let entry = self.textures.remove(texture)?;
+        self.destroy_epoch = self.destroy_epoch.wrapping_add(1);
         let views = entry
             .views
             .iter()
