@@ -5304,3 +5304,295 @@ fn texture_view_slots_follow_the_view_on_vkhost_and_mock() {
     );
     assert_eq!(validation_errors() - before, 0);
 }
+
+/// Compute shader (`LocalSize 1 1 1`) matching `[RootParameter::Constants(1), RootParameter::Uav]`:
+/// writes push constant `tag` (offset 0) to the 64-bit buffer device address in
+/// `out_desc.xy` (offset 16).
+fn build_uav_write_cs_tag_first() -> Vec<u32> {
+    let mut w = Words {
+        words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+        next: 1,
+    };
+    let (main, push_var, push_blk, elem_blk) = (w.id(), w.id(), w.id(), w.id());
+    w.op(17, &[1]); // Shader
+    w.op(17, &[5347]); // PhysicalStorageBufferAddresses
+    w.op(14, &[5348, 1]); // PhysicalStorageBuffer64 GLSL450
+    let mut ep = vec![5, main]; // GLCompute
+    ep.extend(str_to_spirv(ENTRY_POINT));
+    ep.push(push_var);
+    w.op(15, &ep);
+    w.op(16, &[main, 17, 1, 1, 1]); // LocalSize 1 1 1
+    w.op(71, &[push_blk, 2]);
+    w.op(72, &[push_blk, 0, 35, 0]); // u32 tag
+    w.op(72, &[push_blk, 1, 35, 16]); // uvec4 out_desc
+    w.op(71, &[elem_blk, 2]);
+    w.op(72, &[elem_blk, 0, 35, 0]);
+    let void = w.id();
+    let fn_ty = w.id();
+    let uint = w.id();
+    let uvec2 = w.id();
+    let uvec4 = w.id();
+    let ptr_push_blk = w.id();
+    let ptr_push_u32 = w.id();
+    let ptr_push_uv4 = w.id();
+    let ptr_psb_elem = w.id();
+    let ptr_psb_u32 = w.id();
+    w.op(19, &[void]);
+    w.op(33, &[fn_ty, void]);
+    w.op(21, &[uint, 32, 0]);
+    w.op(23, &[uvec2, uint, 2]);
+    w.op(23, &[uvec4, uint, 4]);
+    w.op(30, &[push_blk, uint, uvec4]);
+    w.op(30, &[elem_blk, uint]);
+    w.op(32, &[ptr_push_blk, 9, push_blk]);
+    w.op(32, &[ptr_push_u32, 9, uint]);
+    w.op(32, &[ptr_push_uv4, 9, uvec4]);
+    w.op(32, &[ptr_psb_elem, 5349, elem_blk]);
+    w.op(32, &[ptr_psb_u32, 5349, uint]);
+    let (c0, c1) = (w.id(), w.id());
+    w.op(43, &[uint, c0, 0]);
+    w.op(43, &[uint, c1, 1]);
+    w.op(59, &[ptr_push_blk, push_var, 9]);
+    let label = w.id();
+    w.op(54, &[void, main, 0, fn_ty]);
+    w.op(248, &[label]);
+    let pt = w.value(65, ptr_push_u32, &[push_var, c0]);
+    let tag = w.value(61, uint, &[pt]);
+    let pa = w.value(65, ptr_push_uv4, &[push_var, c1]);
+    let desc = w.value(61, uvec4, &[pa]);
+    let lo = w.value(81, uint, &[desc, 0]);
+    let hi = w.value(81, uint, &[desc, 1]);
+    let addr_uv2 = w.value(80, uvec2, &[lo, hi]);
+    let p_elem = w.value(124, ptr_psb_elem, &[addr_uv2]);
+    let p_u32 = w.value(65, ptr_psb_u32, &[p_elem, c0]);
+    w.op(62, &[p_u32, tag, 2, 4]);
+    w.op(253, &[]);
+    w.op(56, &[]);
+    w.words[3] = w.next;
+    w.words
+}
+
+#[test]
+fn direct_command_list_on_vkhost_and_mock() {
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferRange, CommandListKind, DispatchArgs, DrawArgs, Rect,
+        RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, Viewport,
+    };
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState,
+        ShaderCode, ShaderDesc,
+    };
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+
+    conformance_case_with_fixtures(
+        || Box::new(MockHost::new()) as Box<dyn HostGpu>,
+        &Fixtures::new(&RootFields),
+        "direct_command_list_interleaves_graphics_and_compute",
+    );
+    conformance_case_with_fixtures(
+        || Box::new(vkhost(device)) as Box<dyn HostGpu>,
+        &Fixtures::new(&RootFields),
+        "direct_command_list_interleaves_graphics_and_compute",
+    );
+
+    // End-to-end interleaved draw -> dispatch -> draw -> dispatch on ONE Direct
+    // command list with distinct root layouts ([Uav, Constants(1)] vs
+    // [Constants(1), Uav]), without re-binding or re-setting root arguments.
+    let vk = vkhost(device);
+    let gfx_params = [
+        RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+    ];
+    let cmp_params = [
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+        RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    let gfx_sig = vk
+        .create_root_signature(&RootSignatureDesc::new(&gfx_params))
+        .unwrap();
+    let cmp_sig = vk
+        .create_root_signature(&RootSignatureDesc::new(&cmp_params))
+        .unwrap();
+    let vs_words = build_fullscreen_vs();
+    let fs_words = build_uav_write_fs();
+    let cs_words = build_uav_write_cs_tag_first();
+    let gfx_pipe = vk
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: gfx_sig,
+            vertex: ShaderDesc::new(
+                ShaderStage::Vertex,
+                ShaderCode::Spirv(&vs_words),
+                ENTRY_POINT,
+            ),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&fs_words),
+                ENTRY_POINT,
+            ),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &[],
+            depth_format: None,
+            depth: DepthState::disabled(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        })
+        .unwrap();
+    let cmp_pipe = vk
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            cmp_sig,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&cs_words),
+                ENTRY_POINT,
+            ),
+        ))
+        .unwrap();
+
+    let out_buf = vk
+        .create_buffer(&BufferDesc::new(
+            16,
+            BufferUsage {
+                unordered_access: true,
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .unwrap();
+    let readback = vk
+        .create_buffer(&BufferDesc::new(16, BufferUsage::STAGING).in_memory(MemoryClass::Readback))
+        .unwrap();
+    let out_addr = vk.buffer_address(out_buf).unwrap();
+    let list = vk.create_command_list(CommandListKind::Direct).unwrap();
+    let fence = vk.create_fence(0).unwrap();
+
+    let gfx_tag = 0x1111_2222u32;
+    let cmp_tag = 0x3333_4444u32;
+
+    vk.begin_command_list(list).unwrap();
+    vk.bind_graphics_pipeline(list, gfx_pipe).unwrap();
+    vk.set_root_descriptor(
+        list,
+        RootDescriptor {
+            parameter: 0,
+            address: out_addr,
+            size: 16,
+        },
+    )
+    .unwrap();
+    vk.set_root_constants(list, RootConstants::new(1, &[gfx_tag]))
+        .unwrap();
+    vk.bind_compute_pipeline(list, cmp_pipe).unwrap();
+    vk.set_root_constants(list, RootConstants::new(0, &[cmp_tag]))
+        .unwrap();
+    vk.set_root_descriptor(
+        list,
+        RootDescriptor {
+            parameter: 1,
+            address: out_addr,
+            size: 16,
+        },
+    )
+    .unwrap();
+
+    let record_copy = |dst_offset: u64| {
+        vk.barriers(
+            list,
+            &[Barrier::buffer(
+                out_buf,
+                ResourceState::UnorderedAccess,
+                ResourceState::CopySource,
+            )],
+        )
+        .unwrap();
+        vk.copy_buffer(
+            list,
+            &BufferCopy::new(BufferRange::new(out_buf, 0, 4), readback, dst_offset),
+        )
+        .unwrap();
+        vk.barriers(
+            list,
+            &[Barrier::buffer(
+                out_buf,
+                ResourceState::CopySource,
+                ResourceState::UnorderedAccess,
+            )],
+        )
+        .unwrap();
+    };
+    let record_draw = || {
+        vk.begin_render_pass(
+            list,
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 16, 16)),
+        )
+        .unwrap();
+        vk.set_viewports(list, &[Viewport::new(0.0, 0.0, 16.0, 16.0)])
+            .unwrap();
+        vk.set_scissors(list, &[ScissorRect::new(0, 0, 16, 16)])
+            .unwrap();
+        vk.draw(list, DrawArgs::new(3)).unwrap();
+        vk.end_render_pass(list).unwrap();
+    };
+
+    vk.barriers(
+        list,
+        &[Barrier::buffer(
+            out_buf,
+            ResourceState::Common,
+            ResourceState::UnorderedAccess,
+        )],
+    )
+    .unwrap();
+    record_draw();
+    record_copy(0);
+    vk.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    record_copy(4);
+    record_draw();
+    record_copy(8);
+    vk.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    record_copy(12);
+    vk.end_command_list(list).unwrap();
+
+    vk.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
+        .unwrap();
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    let mut out = [0u8; 16];
+    let mut mapped = vk.map_buffer(readback, 0, 16).unwrap();
+    mapped.read(0, &mut out).unwrap();
+    vk.unmap_buffer(mapped);
+    let got: [u32; 4] =
+        std::array::from_fn(|i| u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()));
+    assert_eq!(got, [gfx_tag, cmp_tag, gfx_tag, cmp_tag]);
+
+    vk.destroy_fence(fence);
+    vk.destroy_command_list(list);
+    vk.destroy_buffer(readback);
+    vk.destroy_buffer(out_buf);
+    vk.destroy_compute_pipeline(cmp_pipe);
+    vk.destroy_graphics_pipeline(gfx_pipe);
+    vk.destroy_root_signature(cmp_sig);
+    vk.destroy_root_signature(gfx_sig);
+    assert_validation_clean(before);
+}

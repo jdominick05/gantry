@@ -1156,6 +1156,14 @@ impl Bound {
     }
 }
 
+/// Which pipeline bind point's root state is targeted by untyped root calls
+/// or currently owns the command buffer's live Vulkan push constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveRoot {
+    Graphics,
+    Compute,
+}
+
 /// One list's root state for a recording (RFC 0008 section 7.2).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RootState {
@@ -1172,6 +1180,13 @@ pub(crate) struct RootState {
 pub(crate) type Written = Range<usize>;
 
 impl RootState {
+    /// Clear bindings, heaps, and shadow while retaining the shadow allocation.
+    pub(crate) fn clear(&mut self) {
+        self.bound = None;
+        self.shadow.clear();
+        self.heaps = HeapPair::default();
+    }
+
     /// A pipeline on `signature` is bound. A different signature zeroes the
     /// shadow, writes its S# table address (`sampler_table`) and forgets
     /// which tables were written; the same one keeps every field. Returns the
@@ -1189,7 +1204,8 @@ impl RootState {
             .filter(|bound| bound.signature == signature)
             .map(|bound| bound.tables);
         if kept.is_none() {
-            self.shadow = vec![0; layout.push_dwords() as usize];
+            self.shadow.clear();
+            self.shadow.resize(layout.push_dwords() as usize, 0);
             if let Some(at) = layout.sampler_table {
                 let at = at as usize;
                 self.shadow[at] = sampler_table as u32;

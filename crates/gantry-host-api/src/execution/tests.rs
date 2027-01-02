@@ -127,6 +127,7 @@ fn full_is_every_write_to_every_access_across_all_commands() {
     for kind in [
         CommandListKind::Graphics,
         CommandListKind::Compute,
+        CommandListKind::Direct,
         CommandListKind::Copy,
     ] {
         assert_eq!(full.check(kind), Ok(()));
@@ -168,6 +169,7 @@ fn check_refuses_a_stage_the_list_kind_cannot_run() {
         for (kind, ok) in [
             (CommandListKind::Graphics, true),
             (CommandListKind::Compute, compute_ok),
+            (CommandListKind::Direct, true),
             (CommandListKind::Copy, copy_ok),
         ] {
             // A bad stage on either side is refused, with the same words.

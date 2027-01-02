@@ -18,8 +18,31 @@ pub enum CommandListKind {
     Graphics,
     /// Barriers, copies, clears, dispatches and compute state.
     Compute,
+    /// Barriers, copies, clears, render passes, draws, dispatches, and both
+    /// graphics and compute pipeline/root state on one command list.
+    Direct,
     /// Barriers and copies only.
     Copy,
+}
+
+impl CommandListKind {
+    /// Whether this command list kind may record render passes, draws, and
+    /// graphics pipeline or dynamic state.
+    pub const fn allows_graphics(self) -> bool {
+        matches!(self, Self::Graphics | Self::Direct)
+    }
+
+    /// Whether this command list kind may record compute dispatches and bind
+    /// compute pipelines.
+    pub const fn allows_compute(self) -> bool {
+        matches!(self, Self::Compute | Self::Direct)
+    }
+
+    /// Whether this command list kind may record clears, root bindings, and
+    /// descriptor heap bindings.
+    pub const fn allows_clears(self) -> bool {
+        !matches!(self, Self::Copy)
+    }
 }
 
 /// A barrier on one buffer, or on one texture subresource window.

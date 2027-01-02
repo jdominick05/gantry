@@ -597,6 +597,12 @@ struct MockFence {
     value: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveRoot {
+    Graphics,
+    Compute,
+}
+
 struct MockList {
     kind: CommandListKind,
     state: ListState,
@@ -609,11 +615,14 @@ struct MockList {
     in_pass: bool,
     /// The graphics pipeline bound for subsequent draws, if any.
     graphics_pipeline: Option<GraphicsPipelineId>,
+    /// The root signature of the bound graphics pipeline, if any.
+    graphics_signature: Option<RootSignatureId>,
     /// The compute pipeline bound for subsequent dispatches, if any.
     compute_pipeline: Option<ComputePipelineId>,
-    /// The root signature of the bound pipeline, if any; root bindings are
-    /// validated against it.
-    signature: Option<RootSignatureId>,
+    /// The root signature of the bound compute pipeline, if any.
+    compute_signature: Option<RootSignatureId>,
+    /// Which root state untyped `set_root_*` / `set_descriptor_table` mutate.
+    active_root: Option<ActiveRoot>,
     /// The sample count shared by the open pass's attachments, if one is open.
     pass_samples: Option<u32>,
     /// The open pass's colour attachment formats, in order.
@@ -1305,8 +1314,10 @@ impl HostGpu for MockHost {
                 index_buffer: None,
                 in_pass: false,
                 graphics_pipeline: None,
+                graphics_signature: None,
                 compute_pipeline: None,
-                signature: None,
+                compute_signature: None,
+                active_root: None,
                 pass_samples: None,
                 pass_colors: Vec::new(),
                 pass_depth: None,
@@ -1331,8 +1342,10 @@ impl HostGpu for MockHost {
         slot.index_buffer = None;
         slot.in_pass = false;
         slot.graphics_pipeline = None;
+        slot.graphics_signature = None;
         slot.compute_pipeline = None;
-        slot.signature = None;
+        slot.compute_signature = None;
+        slot.active_root = None;
         slot.pass_samples = None;
         slot.pass_colors.clear();
         slot.pass_depth = None;
@@ -1361,6 +1374,11 @@ impl HostGpu for MockHost {
         slot.ops.clear();
         slot.index_buffer = None;
         slot.in_pass = false;
+        slot.graphics_pipeline = None;
+        slot.graphics_signature = None;
+        slot.compute_pipeline = None;
+        slot.compute_signature = None;
+        slot.active_root = None;
         Ok(())
     }
 
@@ -1712,7 +1730,8 @@ impl HostGpu for MockHost {
         let signature = get(&mut state.graphics, pipeline)?.root_signature;
         let slot = get(&mut state.lists, list)?;
         slot.graphics_pipeline = Some(pipeline);
-        slot.signature = Some(signature);
+        slot.graphics_signature = Some(signature);
+        slot.active_root = Some(ActiveRoot::Graphics);
         slot.ops.push(Op::Recorded);
         Ok(())
     }
@@ -1727,7 +1746,8 @@ impl HostGpu for MockHost {
         let signature = get(&mut state.compute, pipeline)?.root_signature;
         let slot = get(&mut state.lists, list)?;
         slot.compute_pipeline = Some(pipeline);
-        slot.signature = Some(signature);
+        slot.compute_signature = Some(signature);
+        slot.active_root = Some(ActiveRoot::Compute);
         slot.ops.push(Op::Recorded);
         Ok(())
     }
@@ -2041,6 +2061,9 @@ impl HostGpu for MockHost {
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
         let mut state = self.lock();
         recording_as(&mut state, list, CommandListKind::Compute)?;
+        if get(&mut state.lists, list)?.in_pass {
+            return Err(GpuError::InvalidArgument("dispatch inside a render pass"));
+        }
         let pipeline = get(&mut state.lists, list)?
             .compute_pipeline
             .ok_or(GpuError::InvalidArgument("dispatch needs a bound pipeline"))?;
@@ -2467,7 +2490,14 @@ fn recording(state: &mut State, list: CommandListId) -> GpuResult<CommandListKin
 }
 
 fn recording_as(state: &mut State, list: CommandListId, kind: CommandListKind) -> GpuResult<()> {
-    if recording(state, list)? == kind {
+    let actual = recording(state, list)?;
+    let allowed = match kind {
+        CommandListKind::Graphics => actual.allows_graphics(),
+        CommandListKind::Compute => actual.allows_compute(),
+        CommandListKind::Direct => actual == CommandListKind::Direct,
+        CommandListKind::Copy => actual == CommandListKind::Copy,
+    };
+    if allowed {
         Ok(())
     } else {
         Err(GpuError::InvalidArgument(
@@ -2477,15 +2507,21 @@ fn recording_as(state: &mut State, list: CommandListId, kind: CommandListKind) -
 }
 
 /// The signature parameter a root binding names, when this list has a bound
-/// pipeline. No pipeline means no layout to check against yet.
+/// pipeline on the active root. No pipeline means no layout to check against
+/// yet.
 fn bound_parameter(
     state: &mut State,
     list: CommandListId,
     parameter: u32,
 ) -> GpuResult<Option<MockRootParameter>> {
-    let signature = match get(&mut state.lists, list)?.signature {
-        Some(signature) => signature,
-        None => return Ok(None),
+    let slot = get(&mut state.lists, list)?;
+    let signature = match slot.active_root {
+        Some(ActiveRoot::Graphics) => slot.graphics_signature,
+        Some(ActiveRoot::Compute) => slot.compute_signature,
+        None => None,
+    };
+    let Some(signature) = signature else {
+        return Ok(None);
     };
     let signature = peek(&state.signatures, signature)?;
     signature
@@ -2496,13 +2532,15 @@ fn bound_parameter(
         .ok_or(GpuError::InvalidArgument("root parameter does not exist"))
 }
 
-/// Clears are valid on graphics and compute lists, but not on a copy list.
+/// Clears are valid on graphics, compute, and direct lists, but not on a copy
+/// list.
 fn recording_graphics_or_compute(state: &mut State, list: CommandListId) -> GpuResult<()> {
-    match recording(state, list)? {
-        CommandListKind::Graphics | CommandListKind::Compute => Ok(()),
-        CommandListKind::Copy => Err(GpuError::InvalidArgument(
+    if recording(state, list)?.allows_clears() {
+        Ok(())
+    } else {
+        Err(GpuError::InvalidArgument(
             "command list kind does not allow this",
-        )),
+        ))
     }
 }
 

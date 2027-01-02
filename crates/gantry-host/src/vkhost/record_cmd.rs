@@ -139,6 +139,8 @@ impl VkHost {
             staging: Vec::new(),
             destroyed: false,
             call_marks: None,
+            last_bound_graphics_vk: None,
+            last_bound_compute_vk: None,
         }));
         Ok(self.lists_write().insert(entry))
     }
@@ -190,6 +192,8 @@ impl VkHost {
             return Err(self.map_vk_error("begin_command_list", err));
         }
         entry.list.begun(vk_list);
+        entry.last_bound_graphics_vk = None;
+        entry.last_bound_compute_vk = None;
         if let Some(old) = entry.call_marks.take() {
             self.call_marks.discard(old);
         }
@@ -246,6 +250,8 @@ impl VkHost {
         }
         self.drop_vk_list(&mut entry.list);
         entry.list.reset();
+        entry.last_bound_graphics_vk = None;
+        entry.last_bound_compute_vk = None;
         // The discarded recording was never submitted.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
@@ -964,6 +970,8 @@ impl VkHost {
             let vk_list = std::mem::take(&mut guard.list.payload);
             self.finish_vk_list(vk_list, value);
             guard.list.mark_submitted(value);
+            guard.last_bound_graphics_vk = None;
+            guard.last_bound_compute_vk = None;
         }
         drop(guards);
         drop(wait_hint);
@@ -1102,7 +1110,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         if entry.list.in_pass() {
@@ -1163,7 +1171,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
         if entry.list.in_pass() {

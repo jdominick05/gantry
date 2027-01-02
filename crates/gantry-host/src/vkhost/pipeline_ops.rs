@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
-use gantry_host_api::command::CommandListKind;
 use gantry_host_api::descriptor::SamplerDescEx;
 use gantry_host_api::handle::{
     CommandListId, ComputePipelineId, GraphicsPipelineId, RootSignatureId,
@@ -33,8 +32,8 @@ use super::rect_list::{
     RectListStage,
 };
 use super::roots::{
-    self, check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline,
-    RootLayout, RootState, Signature,
+    self, check_sampler_for_device, root_layout, root_layout_ex, ActiveRoot, BoundPipeline,
+    Pipeline, RootLayout, RootState, Signature,
 };
 use super::shaders::{
     check_compute, check_compute_subgroup_size, check_graphics_ex, check_graphics_subgroup_size,
@@ -194,13 +193,19 @@ impl VkHost {
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
         let roots = self.roots_read();
-        let (wanted, bind_point) = match pipeline {
-            BoundPipeline::Graphics(_) => {
-                (CommandListKind::Graphics, vk::PipelineBindPoint::GRAPHICS)
-            }
-            BoundPipeline::Compute(_) => (CommandListKind::Compute, vk::PipelineBindPoint::COMPUTE),
+        let (allowed, bind_point, side) = match pipeline {
+            BoundPipeline::Graphics(_) => (
+                entry.list.kind.allows_graphics(),
+                vk::PipelineBindPoint::GRAPHICS,
+                ActiveRoot::Graphics,
+            ),
+            BoundPipeline::Compute(_) => (
+                entry.list.kind.allows_compute(),
+                vk::PipelineBindPoint::COMPUTE,
+                ActiveRoot::Compute,
+            ),
         };
-        if entry.list.kind != wanted {
+        if !allowed {
             return Err(WRONG_KIND);
         }
         let pipe_entry = roots.pipeline(pipeline)?;
@@ -209,19 +214,35 @@ impl VkHost {
         // A destroyed signature cannot be bound: the root bindings check
         // against it, and its S# table is gone.
         let sampler_table = roots.signatures.get(signature)?.sampler_table;
-        unsafe { device.cmd_bind_pipeline(vk_list.cmd, bind_point, vk_pipeline) };
-        let written = entry
-            .list
-            .root
-            .bind(pipeline, signature, layout, sampler_table);
-        push(
-            device,
-            vk_list.cmd,
-            vk_layout,
-            self.context.features.pipeline_stages(),
-            0,
-            &entry.list.root.shadow[written],
-        );
+        let last_vk = match side {
+            ActiveRoot::Graphics => &mut entry.last_bound_graphics_vk,
+            ActiveRoot::Compute => &mut entry.last_bound_compute_vk,
+        };
+        if *last_vk != Some(vk_pipeline) {
+            unsafe { device.cmd_bind_pipeline(vk_list.cmd, bind_point, vk_pipeline) };
+            *last_vk = Some(vk_pipeline);
+        }
+        let was_pushed = entry.list.pushed_root == Some(side);
+        let root = entry.list.root_for_mut(side);
+        let sig_changed = root
+            .bound
+            .as_ref()
+            .is_none_or(|bound| bound.signature != signature);
+        let prev_heaps = root.bound.as_ref().map(|bound| bound.heaps);
+        let written = root.bind(pipeline, signature, layout, sampler_table);
+        let heaps_changed = prev_heaps != Some(root.heaps);
+        if sig_changed || !was_pushed || heaps_changed {
+            push(
+                device,
+                vk_list.cmd,
+                vk_layout,
+                self.context.features.pipeline_stages(),
+                0,
+                &root.shadow[written],
+            );
+        }
+        entry.list.active_root = Some(side);
+        entry.list.pushed_root = Some(side);
         let used = [pipeline.into(), Used::Signature(signature)];
         entry.list.uses(&used);
         entry.list.note_recorded_bytes(CMD_BASE_BYTES);
@@ -240,28 +261,41 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
-        let written = write(&mut entry.list.root)?;
+        let side = entry.list.active_root_side();
+        let was_pushed = entry.list.pushed_root == Some(side);
+        let root = entry.list.root_for_mut(side);
+        let written = write(root)?;
         // `write` succeeds only with a pipeline bound, and a bound pipeline
         // is live while the list is recording.
-        let bound = entry
-            .list
-            .root
+        let bound = root
             .bound
             .as_ref()
             .ok_or(GpuError::InvalidArgument("root binding without a pipeline"))?;
         let roots = self.roots_read();
         let layout = roots.pipeline(bound.pipeline)?.payload.layout;
-        push(
-            device,
-            vk_list.cmd,
-            layout,
-            self.context.features.pipeline_stages(),
-            written.start,
-            &entry.list.root.shadow[written],
-        );
+        if was_pushed {
+            push(
+                device,
+                vk_list.cmd,
+                layout,
+                self.context.features.pipeline_stages(),
+                written.start,
+                &root.shadow[written],
+            );
+        } else {
+            push(
+                device,
+                vk_list.cmd,
+                layout,
+                self.context.features.pipeline_stages(),
+                0,
+                &root.shadow,
+            );
+            entry.list.pushed_root = Some(side);
+        }
         entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         Ok(())
     }
