@@ -42,4 +42,6 @@ pub(super) use ops::{
     parse_global, parse_mubuf, parse_scratch,
 };
 pub(super) use scratch::{scratch_load_helper, scratch_store_helper};
-pub(super) use subword::{SubwordConsts, SubwordTarget, subword_load_helper, subword_store_helper};
+pub(super) use subword::{
+    SubwordConsts, SubwordTarget, emit_cas_rmw, subword_load_helper, subword_store_helper,
+};

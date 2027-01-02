@@ -84,7 +84,7 @@ fn emit_ptr_for_word(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_cas_rmw(
+pub(in crate::spirv) fn emit_cas_rmw(
     writer: &mut Writer,
     u32_type: u32,
     bool_type: u32,

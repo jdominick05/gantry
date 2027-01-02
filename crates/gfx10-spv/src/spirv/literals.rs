@@ -328,7 +328,7 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                                 SCOPE_DEVICE,
                                 MEMORY_SEMANTICS_RELAXED,
                             ]);
-                            u64s.extend([2, 0xFFFF_FFFF_FFFF_FFFE]);
+                            u64s.extend([2, 8, 0xFFFF_FFFF_FFFF_FFFE]);
                             if let Fields::Buffer { offset, .. } = &inst.fields {
                                 u64s.push(u64::from(*offset & !1));
                             }
