@@ -200,9 +200,13 @@ pub(crate) const fn typed_buffer_format(format: Format) -> Option<(u32, bool)> {
     })
 }
 
-/// VkHost's rows for a buffer view in a heap of `kind` (RFC 0008 section 7.3,
-/// RFC 0012 sections 8 and 10), then its V#.
-pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResult<Record> {
+/// `MockHost`'s rows for a buffer view (optionally counted) in a heap of
+/// `kind`, in its exact check order.
+pub(crate) fn check_buffer_view_mock(
+    view: &BufferView,
+    counter_address: Option<u64>,
+    kind: DescriptorKind,
+) -> GpuResult<()> {
     if view.stride != 0 && view.format.is_some() {
         return Err(GpuError::InvalidArgument(
             "structured buffer view cannot have a format",
@@ -214,8 +218,22 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
     if view.format.is_none() && view.address % 4 != 0 {
         return Err(GpuError::InvalidArgument("buffer view alignment"));
     }
-    if let Some(format) = view.format {
-        view.check_typed(kind)?;
+    view.check_typed(kind)?;
+    if let Some(counter_address) = counter_address {
+        BufferView::check_counter_address(counter_address)?;
+    }
+    Ok(())
+}
+
+/// Encode a buffer view (optionally counted) whose `MockHost` checks
+/// ([`check_buffer_view_mock`]) have already passed, running only the
+/// remaining `VkHost`-specific checks (RFC 0008 section 7.3, RFC 0012 sections
+/// 8 and 10).
+pub(crate) fn encode_checked_buffer_record(
+    view: &BufferView,
+    counter_address: Option<u64>,
+) -> GpuResult<Record> {
+    let mut record = if let Some(format) = view.format {
         let (code, has_alpha) =
             typed_buffer_format(format).ok_or(GpuError::Unsupported("typed buffer view format"))?;
         let texel = format
@@ -223,7 +241,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
             .ok_or(GpuError::Unsupported("typed buffer view format"))?;
         let records = (view.size / u64::from(texel)) as u32;
         let dst_sel = if has_alpha { 0xFAC } else { 0x3AC };
-        return Ok(Record {
+        Record {
             words: [
                 view.address as u32,
                 ((view.address >> 32) as u32 & 0xFFFF) | (texel << 16),
@@ -235,40 +253,56 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
                 0,
             ],
             names: Names::Buffer,
-        });
-    }
-    if !BufferView::is_canonical_48bit_range(view.address, view.size) {
-        return Err(GpuError::Unsupported("buffer address above 48 bits"));
-    }
-    if view.stride > 0x3FFF {
-        return Err(GpuError::Unsupported("structured buffer stride"));
-    }
-    let count = if view.stride != 0 {
-        view.size / u64::from(view.stride)
+        }
     } else {
-        view.size
+        if !BufferView::is_canonical_48bit_range(view.address, view.size) {
+            return Err(GpuError::Unsupported("buffer address above 48 bits"));
+        }
+        if view.stride > 0x3FFF {
+            return Err(GpuError::Unsupported("structured buffer stride"));
+        }
+        let count = if view.stride != 0 {
+            view.size / u64::from(view.stride)
+        } else {
+            view.size
+        };
+        let records =
+            u32::try_from(count).map_err(|_| GpuError::Unsupported("buffer view size"))?;
+        Record {
+            words: [
+                view.address as u32,
+                // Bits 47:32, and the 14-bit stride in bits 29:16.
+                ((view.address >> 32) as u32 & 0xFFFF) | (view.stride << 16),
+                records,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            names: Names::Buffer,
+        }
     };
-    let records = u32::try_from(count).map_err(|_| GpuError::Unsupported("buffer view size"))?;
-    Ok(Record {
-        words: [
-            view.address as u32,
-            // Bits 47:32, and the 14-bit stride in bits 29:16.
-            ((view.address >> 32) as u32 & 0xFFFF) | (view.stride << 16),
-            records,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ],
-        names: Names::Buffer,
-    })
+    if let Some(counter_address) = counter_address {
+        record.words[4] = counter_address as u32;
+        record.words[5] = (counter_address >> 32) as u32;
+    }
+    Ok(record)
+}
+
+/// VkHost's rows for a buffer view in a heap of `kind` (RFC 0008 section 7.3,
+/// RFC 0012 sections 8 and 10), then its V#.
+#[cfg(test)]
+pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResult<Record> {
+    check_buffer_view_mock(view, None, kind)?;
+    encode_checked_buffer_record(view, None)
 }
 
 /// [`buffer_record`] with the address of the view's counter in words 4 and 5
 /// (the module doc has the layout). A record written without a counter is
 /// [`buffer_record`]'s own, whose words 4-7 are zero, so writing over a
 /// counted slot leaves no address behind.
+#[cfg(test)]
 pub(crate) fn counted_buffer_record(
     view: &BufferView,
     counter_address: u64,
@@ -279,21 +313,6 @@ pub(crate) fn counted_buffer_record(
     record.words[4] = counter_address as u32;
     record.words[5] = (counter_address >> 32) as u32;
     Ok(record)
-}
-
-/// The record of a buffer descriptor, counted or not; `None` for any other.
-pub(crate) fn buffer_descriptor_record(
-    descriptor: &Descriptor,
-    kind: DescriptorKind,
-) -> Option<GpuResult<Record>> {
-    match descriptor {
-        Descriptor::Buffer(view) => Some(buffer_record(view, kind)),
-        Descriptor::CountedBuffer {
-            view,
-            counter_address,
-        } => Some(counted_buffer_record(view, *counter_address, kind)),
-        _ => None,
-    }
 }
 
 /// VkHost's row for a T#'s extent: each edge must fit the 14-bit `n - 1`
@@ -419,6 +438,74 @@ pub(crate) fn check_heap(desc: &DescriptorHeapDesc, max_slots: u32) -> GpuResult
     Ok(())
 }
 
+/// `MockHost`'s bounds check for a descriptor write run.
+pub(crate) fn check_run_bounds<B>(heap: &Heap<B>, first: u32, count: usize) -> GpuResult<()> {
+    let end = u32::try_from(count)
+        .ok()
+        .and_then(|count| first.checked_add(count))
+        .ok_or(GpuError::OutOfRange)?;
+    if end > heap.desc.count {
+        return Err(GpuError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// `MockHost`'s descriptor-kind check against a heap of `kind`.
+pub(crate) fn check_descriptor_kind(
+    kind: DescriptorKind,
+    descriptor: &Descriptor,
+) -> GpuResult<()> {
+    let matches = match descriptor {
+        Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => kind == DescriptorKind::Sampler,
+        Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. } => matches!(
+            kind,
+            DescriptorKind::ConstantBufferView
+                | DescriptorKind::ShaderResourceView
+                | DescriptorKind::UnorderedAccessView
+        ),
+        Descriptor::Texture(_) | Descriptor::StorageTexture(_) => matches!(
+            kind,
+            DescriptorKind::ShaderResourceView | DescriptorKind::UnorderedAccessView
+        ),
+        _ => false,
+    };
+    if !matches {
+        return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+    }
+    Ok(())
+}
+
+/// `MockHost`'s usage, aspect, and sRGB checks for a texture view descriptor.
+pub(crate) fn check_texture_view_mock(
+    kind: DescriptorKind,
+    is_storage: bool,
+    usage: TextureUsage,
+    format: Format,
+    aspect: TextureAspect,
+) -> GpuResult<()> {
+    let storage = is_storage || kind == DescriptorKind::UnorderedAccessView;
+    if storage {
+        if !usage.unordered_access {
+            return Err(GpuError::InvalidArgument(
+                "texture is not an unordered access",
+            ));
+        }
+        if aspect == TextureAspect::Stencil {
+            return Err(GpuError::InvalidArgument(
+                "storage texture view cannot name stencil aspect",
+            ));
+        }
+        if format.is_srgb() {
+            return Err(GpuError::InvalidArgument("storage view in an sRGB format"));
+        }
+    } else if kind == DescriptorKind::ShaderResourceView && !usage.sampled {
+        return Err(GpuError::InvalidArgument(
+            "texture is not a shader resource",
+        ));
+    }
+    Ok(())
+}
+
 /// `MockHost`'s `write_descriptors` rows for the whole run: its end
 /// (`OutOfRange` when it wraps or leaves the heap), then each descriptor in
 /// order: its kind against the heap's, and for a texture view the view
@@ -426,97 +513,30 @@ pub(crate) fn check_heap(desc: &DescriptorHeapDesc, max_slots: u32) -> GpuResult
 /// `InvalidHandle`), the usage the heap's kind needs and, for a storage
 /// record, that the view's format is not sRGB (a UAV has no sRGB format, as
 /// on D3D12: write through the linear partner's view).
+#[cfg(test)]
 pub(crate) fn check_write<B>(
     heap: &Heap<B>,
     first: u32,
     descriptors: &[Descriptor],
     view: impl Fn(TextureViewId) -> GpuResult<(TextureUsage, Format, TextureAspect)>,
 ) -> GpuResult<()> {
-    let end = u32::try_from(descriptors.len())
-        .ok()
-        .and_then(|count| first.checked_add(count))
-        .ok_or(GpuError::OutOfRange)?;
-    if end > heap.desc.count {
-        return Err(GpuError::OutOfRange);
-    }
+    check_run_bounds(heap, first, descriptors.len())?;
     let kind = heap.desc.kind;
     for descriptor in descriptors {
-        let matches = match descriptor {
-            Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => kind == DescriptorKind::Sampler,
-            Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. } => matches!(
-                kind,
-                DescriptorKind::ConstantBufferView
-                    | DescriptorKind::ShaderResourceView
-                    | DescriptorKind::UnorderedAccessView
-            ),
-            Descriptor::Texture(_) | Descriptor::StorageTexture(_) => matches!(
-                kind,
-                DescriptorKind::ShaderResourceView | DescriptorKind::UnorderedAccessView
-            ),
-            _ => false,
-        };
-        if !matches {
-            return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
-        }
+        check_descriptor_kind(kind, descriptor)?;
         match descriptor {
-            Descriptor::Buffer(view) | Descriptor::CountedBuffer { view, .. } => {
-                if view.stride != 0 && view.format.is_some() {
-                    return Err(GpuError::InvalidArgument(
-                        "structured buffer view cannot have a format",
-                    ));
-                }
-                if view.stride != 0 && view.size % u64::from(view.stride) != 0 {
-                    return Err(GpuError::InvalidArgument("structured buffer view size"));
-                }
-                if view.format.is_none() && view.address % 4 != 0 {
-                    return Err(GpuError::InvalidArgument("buffer view alignment"));
-                }
-                view.check_typed(kind)?;
-                if let Descriptor::CountedBuffer {
-                    counter_address, ..
-                } = descriptor
-                {
-                    BufferView::check_counter_address(*counter_address)?;
-                }
-            }
+            Descriptor::Buffer(view) => check_buffer_view_mock(view, None, kind)?,
+            Descriptor::CountedBuffer {
+                view,
+                counter_address,
+            } => check_buffer_view_mock(view, Some(*counter_address), kind)?,
             Descriptor::Texture(id) => {
                 let (usage, format, aspect) = view(*id)?;
-                if kind == DescriptorKind::ShaderResourceView && !usage.sampled {
-                    return Err(GpuError::InvalidArgument(
-                        "texture is not a shader resource",
-                    ));
-                }
-                if kind == DescriptorKind::UnorderedAccessView {
-                    if !usage.unordered_access {
-                        return Err(GpuError::InvalidArgument(
-                            "texture is not an unordered access",
-                        ));
-                    }
-                    if aspect == TextureAspect::Stencil {
-                        return Err(GpuError::InvalidArgument(
-                            "storage texture view cannot name stencil aspect",
-                        ));
-                    }
-                    if format.is_srgb() {
-                        return Err(GpuError::InvalidArgument("storage view in an sRGB format"));
-                    }
-                }
+                check_texture_view_mock(kind, false, usage, format, aspect)?;
             }
             Descriptor::StorageTexture(id) => {
                 let (usage, format, aspect) = view(*id)?;
-                if !usage.unordered_access {
-                    return Err(GpuError::InvalidArgument(
-                        "texture is not an unordered access",
-                    ));
-                }
-                if aspect == TextureAspect::Stencil {
-                    return Err(GpuError::InvalidArgument(
-                        "storage texture view cannot name stencil aspect",
-                    ));
-                }
-                if format.is_srgb() {
-                    return Err(GpuError::InvalidArgument("storage view in an sRGB format"));
-                }
+                check_texture_view_mock(kind, true, usage, format, aspect)?;
             }
             _ => {}
         }
@@ -526,6 +546,7 @@ pub(crate) fn check_write<B>(
 
 /// Run [`check_write`] for every run in `runs` before anything changes. When
 /// `check_empty` is `false`, empty runs are skipped.
+#[cfg(test)]
 pub(crate) fn check_write_runs<B>(
     heap: &Heap<B>,
     runs: &[(u32, &[Descriptor])],

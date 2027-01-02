@@ -2531,3 +2531,467 @@ fn plan_non_buffer_plans_samplers_without_texture_table() {
         assert_eq!(saw, Some((42u32, view, expect_storage)));
     }
 }
+
+#[test]
+fn prepare_runs_fused_preserves_error_precedence_and_atomicity() {
+    use super::records::Planned;
+    use super::records_shared::prepare_runs_fused;
+    use super::textures::TextureTable;
+
+    struct SlotPayload {
+        slot: Option<u32>,
+        storage_slot: Option<u32>,
+        storage_slot_r64: Option<u32>,
+    }
+
+    let mut textures = TextureTable::<(), SlotPayload>::new();
+    let tex_desc = TextureDesc::texture_2d(
+        8,
+        8,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let tex = textures.insert(tex_desc, (), 0);
+    let slotted_view = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(11),
+            storage_slot: None,
+            storage_slot_r64: None,
+        },
+    );
+    let unslotted_view = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: None,
+            storage_slot: None,
+            storage_slot_r64: None,
+        },
+    );
+    let bad_tex = textures.insert(
+        TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED),
+        (),
+        0,
+    );
+    let host_err_view = textures.insert_view(
+        TextureViewDesc::level_zero(bad_tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(12),
+            storage_slot: None,
+            storage_slot_r64: None,
+        },
+    );
+    let (gone_tex, dead_view) = {
+        let t = textures.insert(tex_desc, (), 0);
+        let v = textures.insert_view(
+            TextureViewDesc::level_zero(t, Format::R8G8B8A8Unorm),
+            SlotPayload {
+                slot: Some(13),
+                storage_slot: None,
+                storage_slot_r64: None,
+            },
+        );
+        (t, v)
+    };
+    let _ = textures.destroy(gone_tex, 0);
+
+    let srv_heap = heap(SRV, 8, 0x1000);
+    let ok_buf = Descriptor::Buffer(BufferView::raw(0x2000, 64));
+    let unaligned_buf = Descriptor::Buffer(BufferView::raw(0x2002, 16));
+    let above_48_buf = Descriptor::Buffer(BufferView::raw(1 << 48, 64));
+    let sampler = Descriptor::Sampler(SamplerDesc::default());
+    let tex_slotted = Descriptor::Texture(slotted_view);
+    let tex_unslotted = Descriptor::Texture(unslotted_view);
+    let tex_host_err = Descriptor::Texture(host_err_view);
+    let tex_dead = Descriptor::Texture(dead_view);
+
+    let plan_tex = |view: TextureViewId,
+                    desc: &TextureViewDesc,
+                    _payload: &SlotPayload,
+                    t_desc: &TextureDesc,
+                    kind: DescriptorKind,
+                    is_storage: bool| {
+        if view == host_err_view {
+            return Err(GpuError::Unsupported("texture slot filter"));
+        }
+        let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+        Ok(Planned::Texture {
+            view,
+            dimension: desc.dimension,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            storage: is_storage || kind == UAV,
+            format_field: 0,
+        })
+    };
+    let taken = |_desc: &TextureViewDesc, p: &SlotPayload, _t: &TextureDesc, storage: bool| {
+        if storage {
+            p.storage_slot.map(|s| (s, p.storage_slot_r64.unwrap_or(0)))
+        } else {
+            p.slot.map(|s| (s, 0))
+        }
+    };
+    let check_backing = |_: &Heap<&'static str>, _: u32, _: u32| Ok(());
+
+    // Later MockHost errors beat earlier host-specific errors (Unsupported).
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[above_48_buf, tex_slotted]), (2, &[tex_dead])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::InvalidHandle)
+    );
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[tex_host_err]), (1, &[unaligned_buf])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument("buffer view alignment"))
+    );
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[tex_host_err]), (1, &[sampler])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument("descriptor kind mismatch"))
+    );
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[tex_host_err]), (7, &[ok_buf, ok_buf])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::OutOfRange)
+    );
+
+    // Backing-buffer failure in an earlier run also yields to a later MockHost error.
+    let fail_backing = |_: &Heap<&'static str>, first: u32, _: u32| {
+        if first == 0 {
+            Err(GpuError::Unsupported("host-visible memory"))
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[ok_buf]), (1, &[unaligned_buf])],
+            false,
+            0,
+            fail_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument("buffer view alignment"))
+    );
+
+    // All-or-nothing atomicity: an unslotted valid view followed by a host-specific
+    // error returns Err instead of NeedsSlots, so no slot is minted.
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[ok_buf, tex_unslotted, tex_host_err])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::Unsupported("texture slot filter"))
+    );
+
+    // Invalid view with textures = None fails cleanly.
+    assert_eq!(
+        prepare_runs_fused(
+            &srv_heap,
+            Option::<&TextureTable<(), SlotPayload>>::None,
+            &[(0, &[tex_slotted])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .err(),
+        Some(GpuError::InvalidHandle)
+    );
+}
+
+#[test]
+fn prepare_runs_fused_mints_only_missing_slots_and_handles_destroy_epoch() {
+    use super::records::Planned;
+    use super::records_shared::{fill_missing_records, prepare_runs_fused, PrepareOutcome};
+    use super::textures::TextureTable;
+
+    struct SlotPayload {
+        slot: Option<u32>,
+        storage_slot: Option<u32>,
+    }
+
+    let mut textures = TextureTable::<(), SlotPayload>::new();
+    let tex_desc = TextureDesc::texture_2d(
+        16,
+        16,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let tex = textures.insert(tex_desc, (), 0);
+    let slotted_a = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(5),
+            storage_slot: Some(6),
+        },
+    );
+    let unslotted_b = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: None,
+            storage_slot: None,
+        },
+    );
+    let unrelated = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(99),
+            storage_slot: None,
+        },
+    );
+
+    let srv_heap = heap(SRV, 64, 0x1000);
+    let buf = Descriptor::Buffer(BufferView::raw(0x4000, 128));
+    let batch: &[(u32, &[Descriptor])] = &[
+        (
+            0,
+            &[
+                buf,
+                Descriptor::Texture(slotted_a),
+                Descriptor::Texture(unslotted_b),
+                Descriptor::Texture(unslotted_b), // duplicate -> deduplicated
+                Descriptor::StorageTexture(unslotted_b), // distinct storage flag
+            ],
+        ),
+        (8, &[Descriptor::StorageTexture(slotted_a), buf]),
+    ];
+
+    let plan_tex = |view: TextureViewId,
+                    desc: &TextureViewDesc,
+                    _payload: &SlotPayload,
+                    t_desc: &TextureDesc,
+                    kind: DescriptorKind,
+                    is_storage: bool| {
+        let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+        Ok(Planned::Texture {
+            view,
+            dimension: desc.dimension,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            storage: is_storage || kind == UAV,
+            format_field: 0,
+        })
+    };
+    let taken = |_desc: &TextureViewDesc, p: &SlotPayload, _t: &TextureDesc, storage: bool| {
+        if storage {
+            p.storage_slot.map(|s| (s, 0))
+        } else {
+            p.slot.map(|s| (s, 0))
+        }
+    };
+    let check_backing = |_: &Heap<&'static str>, _: u32, _: u32| Ok(());
+
+    let outcome = prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        batch,
+        false,
+        0,
+        check_backing,
+        plan_tex,
+        taken,
+    )
+    .ok()
+    .expect("prepare succeeds");
+    let (mut prepared, missing, saved_epoch) = match outcome {
+        PrepareOutcome::NeedsSlots {
+            prepared,
+            missing,
+            tex_epoch,
+        } => (prepared, missing, tex_epoch),
+        _ => panic!("expected NeedsSlots"),
+    };
+    // Only the two unique missing pairs are requested.
+    assert_eq!(
+        missing.unique,
+        vec![(unslotted_b, false), (unslotted_b, true)]
+    );
+    assert_eq!(missing.entries.len(), 3);
+    assert_eq!(saved_epoch, textures.destroy_epoch());
+
+    // Build expected batch with all slots already populated.
+    let mut ref_textures = TextureTable::<(), SlotPayload>::new();
+    let ref_tex = ref_textures.insert(tex_desc, (), 0);
+    let ref_a = ref_textures.insert_view(
+        TextureViewDesc::level_zero(ref_tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(5),
+            storage_slot: Some(6),
+        },
+    );
+    let ref_b = ref_textures.insert_view(
+        TextureViewDesc::level_zero(ref_tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(21),
+            storage_slot: Some(22),
+        },
+    );
+    let ref_batch: &[(u32, &[Descriptor])] = &[
+        (
+            0,
+            &[
+                buf,
+                Descriptor::Texture(ref_a),
+                Descriptor::Texture(ref_b),
+                Descriptor::Texture(ref_b),
+                Descriptor::StorageTexture(ref_b),
+            ],
+        ),
+        (8, &[Descriptor::StorageTexture(ref_a), buf]),
+    ];
+    let expected = match prepare_runs_fused(
+        &srv_heap,
+        Some(&ref_textures),
+        ref_batch,
+        false,
+        0,
+        check_backing,
+        plan_tex,
+        taken,
+    )
+    .ok()
+    .expect("ref prepare succeeds")
+    {
+        PrepareOutcome::Ready(p) => p,
+        _ => panic!("expected Ready"),
+    };
+
+    // Unchanged epoch fast path fills only missing records with identical words and tags.
+    let minted = [(21, 0), (22, 0)];
+    fill_missing_records(&mut prepared, &missing, &minted, saved_epoch, &textures, 0).unwrap();
+    assert_eq!(prepared.spans, expected.spans);
+    assert_eq!(prepared.named, expected.named);
+    for (got, exp) in prepared.records.iter().zip(expected.records.iter()) {
+        assert_eq!(got.map(|r| r.words), exp.map(|r| r.words));
+    }
+
+    // Destroying an unrelated view bumps destroy_epoch, but batch views remain live.
+    let _ = textures.destroy_view(unrelated);
+    assert_ne!(textures.destroy_epoch(), saved_epoch);
+    fill_missing_records(&mut prepared, &missing, &minted, saved_epoch, &textures, 0).unwrap();
+
+    // Destroying a previously-missing view across the window returns InvalidHandle.
+    let _ = textures.destroy_view(unslotted_b);
+    assert_eq!(
+        fill_missing_records(&mut prepared, &missing, &minted, saved_epoch, &textures, 0),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // Destroying an already-slotted view across the window also returns InvalidHandle.
+    let epoch_before_a = textures.destroy_epoch();
+    let _ = textures.destroy_view(slotted_a);
+    let empty_missing = super::records_shared::MissingSlots::default();
+    assert_eq!(
+        fill_missing_records(
+            &mut prepared,
+            &empty_missing,
+            &[],
+            epoch_before_a,
+            &textures,
+            0,
+        ),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // Large missing set (> 16 unique views) exercises HashMap deduplication.
+    let tex2 = textures.insert(tex_desc, (), 0);
+    let mut views = Vec::new();
+    for _ in 0..20 {
+        views.push(textures.insert_view(
+            TextureViewDesc::level_zero(tex2, Format::R8G8B8A8Unorm),
+            SlotPayload {
+                slot: None,
+                storage_slot: None,
+            },
+        ));
+    }
+    let mut large_descs: Vec<Descriptor> = views.iter().copied().map(Descriptor::Texture).collect();
+    large_descs.push(Descriptor::Texture(views[0]));
+    large_descs.push(Descriptor::Texture(views[19]));
+    let large_outcome = prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        &[(0, &large_descs)],
+        false,
+        0,
+        check_backing,
+        plan_tex,
+        taken,
+    )
+    .ok()
+    .expect("large prepare succeeds");
+    match large_outcome {
+        PrepareOutcome::NeedsSlots { missing, .. } => {
+            assert_eq!(missing.unique.len(), 20);
+            assert_eq!(missing.entries.len(), 22);
+            assert_eq!(missing.entries[20].unique_idx, 0);
+            assert_eq!(missing.entries[21].unique_idx, 19);
+        }
+        _ => panic!("expected NeedsSlots"),
+    }
+
+    // Destroying the parent texture bumps destroy_epoch and invalidates its views.
+    let epoch_before_tex = textures.destroy_epoch();
+    let _ = textures.destroy(tex2, 0);
+    assert_ne!(textures.destroy_epoch(), epoch_before_tex);
+    assert!(textures.view(views[0]).is_err());
+}
