@@ -568,6 +568,7 @@ pub(super) fn emit_stage_with_emit_options(
         rt_load_fns: decls.rt_load_fns,
         rt_atomic_load_fns: decls.rt_atomic_load_fns,
         rt_load_d16_half_fn: decls.rt_load_d16_half_fn,
+        unaligned_half_store_fn: decls.unaligned_half_store_fn,
         format_table: decls.format_table,
         format_table_elem_ptr: decls.format_table_elem_ptr,
         rodata_load: decls.rodata_load_fn,
@@ -901,6 +902,7 @@ pub(super) struct StageEmit<'a> {
     rt_load_fns: [Option<u32>; 2],
     rt_atomic_load_fns: [Option<u32>; 2],
     rt_load_d16_half_fn: Option<u32>,
+    unaligned_half_store_fn: Option<u32>,
     /// RFC 0012's `Private` `[uvec4; 128]` runtime-format lookup table and its
     /// element pointer type, when a module has a runtime-format access.
     format_table: Option<u32>,

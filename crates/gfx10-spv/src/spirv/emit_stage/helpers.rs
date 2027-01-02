@@ -35,6 +35,7 @@ pub(super) struct HelperTypes {
     pub(super) phys_subword_stores: [Option<(u32, u32)>; 2],
     pub(super) rt_load_type: Option<u32>,
     pub(super) rt_load_d16_half_type: Option<u32>,
+    pub(super) unaligned_half_store_type: Option<u32>,
     pub(super) scratch_elem_ptr: Option<u32>,
     pub(super) scratch_load_type: Option<u32>,
     pub(super) scratch_store_type: Option<u32>,
@@ -191,6 +192,7 @@ impl StageEmit<'_> {
             phys_subword_stores,
             rt_load_type,
             rt_load_d16_half_type,
+            unaligned_half_store_type,
             scratch_elem_ptr,
             scratch_load_type,
             scratch_store_type,
@@ -241,6 +243,7 @@ impl StageEmit<'_> {
             rt_load_fns,
             rt_atomic_load_fns,
             rt_load_d16_half_fn,
+            unaligned_half_store_fn,
             scratch_array_ptr,
             scratch_load: scratch_load_fn,
             scratch_store: scratch_store_fn,
@@ -720,6 +723,13 @@ impl StageEmit<'_> {
             }
             if let (Some(function), Some(ty)) = (rt_load_d16_half_fn, rt_load_d16_half_type) {
                 self.rt_load_d16_half_helper(writer, function, ty)?;
+            }
+            if let (Some(function), Some(ty), Some((sub2_fn, _))) = (
+                unaligned_half_store_fn,
+                unaligned_half_store_type,
+                phys_subword_stores[1],
+            ) {
+                self.unaligned_half_store_helper(writer, function, ty, sub2_fn)?;
             }
         }
         if let (Some(arr_ptr), Some(elem_ptr)) = (scratch_array_ptr, scratch_elem_ptr) {
