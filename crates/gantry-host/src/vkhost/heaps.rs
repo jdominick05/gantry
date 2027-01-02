@@ -634,10 +634,14 @@ impl BlockData {
 
 /// The records of one block of slots, paired with the
 /// `TextureTable::destroy_epoch()` (`0` = unvalidated/invalidated) at which
-/// every slot in the block was confirmed live during a full-block scan.
+/// every texture view in the block was confirmed live (`validated_tex_epoch`),
+/// or at which a scan outside a partial slice already observed a dead texture
+/// view (`unpromotable_tex_epoch`) so repeated partial scans avoid rescanning
+/// the rest of the block until the epoch advances or the block is mutated.
 pub(crate) struct RecordBlock {
     pub(crate) data: RwLock<BlockData>,
     pub(crate) validated_tex_epoch: AtomicU64,
+    pub(crate) unpromotable_tex_epoch: AtomicU64,
 }
 
 impl RecordBlock {
@@ -645,11 +649,18 @@ impl RecordBlock {
         Self {
             data: RwLock::new(BlockData::new(slots)),
             validated_tex_epoch: AtomicU64::new(0),
+            unpromotable_tex_epoch: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn read_data(&self) -> RwLockReadGuard<'_, BlockData> {
         self.data.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[inline]
+    pub(crate) fn clear_validation(&self) {
+        self.validated_tex_epoch.store(0, Ordering::Release);
+        self.unpromotable_tex_epoch.store(0, Ordering::Release);
     }
 }
 
@@ -780,7 +791,7 @@ impl<B> Heap<B> {
         while let Some(first_rec) = iter.next() {
             let block_idx = slot / RECORD_BLOCK;
             let block = &mut self.records[block_idx];
-            block.validated_tex_epoch.store(0, Ordering::Release);
+            block.clear_validation();
             let data = block.data.get_mut().unwrap_or_else(|p| p.into_inner());
             let in_block = slot % RECORD_BLOCK;
             let old = data.replace_slot(in_block, first_rec);
@@ -894,6 +905,7 @@ impl<B> Heap<B> {
                 continue;
             }
             let mut block_view_err = None;
+            let mut seen_non_buffer = 0usize;
             let part_written =
                 data.records[in_block..][..count]
                     .iter()
@@ -903,6 +915,7 @@ impl<B> Heap<B> {
                             names: Names::Texture(view),
                             ..
                         }) => {
+                            seen_non_buffer += 1;
                             if first_view_err.is_none() && block_view_err.is_none() {
                                 if let Err(err) = query(Some(*view)) {
                                     block_view_err = Some(err);
@@ -910,7 +923,12 @@ impl<B> Heap<B> {
                             }
                             true
                         }
-                        Some(_) => true,
+                        Some(Record { names, .. }) => {
+                            if *names != Names::Buffer {
+                                seen_non_buffer += 1;
+                            }
+                            true
+                        }
                     });
             if !part_written {
                 written = false;
@@ -921,12 +939,43 @@ impl<B> Heap<B> {
                     first_view_err = Some(err);
                 }
             } else if let Some(epoch) = tex_epoch {
-                if epoch != 0
-                    && first_view_err.is_none()
-                    && in_block == 0
-                    && count == data.records.len()
-                {
-                    block.validated_tex_epoch.store(epoch, Ordering::Release);
+                if epoch != 0 && first_view_err.is_none() {
+                    let is_full_block = in_block == 0 && count == data.records.len();
+                    if is_full_block || seen_non_buffer == data.non_buffer_count {
+                        block.validated_tex_epoch.store(epoch, Ordering::Release);
+                    } else if block.unpromotable_tex_epoch.load(Ordering::Acquire) != epoch {
+                        let mut remaining = data.non_buffer_count - seen_non_buffer;
+                        let mut check_other = |slice: &[Option<Record>]| -> bool {
+                            for record in slice {
+                                if remaining == 0 {
+                                    return true;
+                                }
+                                match record {
+                                    Some(Record {
+                                        names: Names::Texture(view),
+                                        ..
+                                    }) => {
+                                        remaining -= 1;
+                                        if query(Some(*view)).is_err() {
+                                            return false;
+                                        }
+                                    }
+                                    Some(Record { names, .. }) if *names != Names::Buffer => {
+                                        remaining -= 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            true
+                        };
+                        let rest_ok = check_other(&data.records[..in_block])
+                            && check_other(&data.records[in_block + count..]);
+                        if rest_ok {
+                            block.validated_tex_epoch.store(epoch, Ordering::Release);
+                        } else {
+                            block.unpromotable_tex_epoch.store(epoch, Ordering::Release);
+                        }
+                    }
                 }
             }
             slot = next;

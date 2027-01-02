@@ -22,6 +22,7 @@ use super::placed::{self, VkBuffer};
 use super::pool_cache::{PoolDevice, PoolKey, CMD_BARRIER_BYTES};
 use super::rect_list::drain_rect_list_gs_cache;
 use super::roots::{RetiredRoot, SetSlot};
+use super::staging_pool::StagingDevice;
 use super::swapchain::check_swapchain_view;
 #[cfg(test)]
 use super::textures::TextureTable;
@@ -37,7 +38,7 @@ use super::{
     Submission, VkHost, VkList, VkTexture, VkView, TRANSITION_PENDING,
 };
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
-use crate::resources::{Buffer, Placement};
+use crate::resources::{Allocator, Buffer, MemoryKind, Placement};
 use crate::sync::barrier as memory_barrier;
 
 /// Every retired list, fence and texture whose submission is at or below
@@ -117,6 +118,27 @@ impl PoolDevice for ash::Device {
     }
 }
 
+impl StagingDevice for Allocator {
+    type Buffer = Buffer;
+    type Error = anyhow::Error;
+
+    fn create_staging(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> anyhow::Result<Self::Buffer> {
+        self.create_staging_buffer(size, usage, MemoryKind::Device)
+    }
+
+    fn buffer_size(&self, buffer: &Self::Buffer) -> u64 {
+        buffer.size
+    }
+
+    fn destroy_staging(&self, buffer: Self::Buffer) {
+        self.destroy_buffer(buffer);
+    }
+}
+
 impl VkHost {
     /// A shared pool for `key`, the caller's until [`Self::close_vk_list`],
     /// and a primary buffer of it (reused or newly allocated), the caller's
@@ -174,6 +196,14 @@ impl VkHost {
             ListState::Ready => {}
         }
         self.finish_vk_list(vk_list, 0);
+    }
+
+    /// Acquire a recycled `DEVICE_LOCAL` transient staging/scratch buffer of at
+    /// least `min_bytes`.
+    pub(super) fn acquire_staging(&self, min_bytes: u64) -> anyhow::Result<Buffer> {
+        let cached = self.last_completed.load(Ordering::Acquire);
+        self.staging_pool
+            .acquire_with(&self.allocator, min_bytes, cached, || self.completed_now())
     }
 
     /// The host-timeline value the GPU has finished. A caller's fence wait
@@ -410,13 +440,6 @@ impl VkHost {
         } else {
             (Vec::new(), false)
         };
-        // (RFC 0011 section 6.7) Cross-path copy staging whose submission
-        // has completed.
-        let (staging, keep) = std::mem::take(&mut submission.staging_retired)
-            .into_iter()
-            .partition(|(value, _)| *value <= completed);
-        submission.staging_retired = keep;
-        let staging_pending = !submission.staging_retired.is_empty();
         let (views, keep_views) = std::mem::take(&mut submission.views_retired)
             .into_iter()
             .partition(|(value, _)| *value <= completed);
@@ -447,7 +470,6 @@ impl VkHost {
             || queries_pending
             || commands_pending
             || textures_pending
-            || staging_pending
             || views_pending
             || set_pending
             || sparse_pending;
@@ -464,9 +486,6 @@ impl VkHost {
             if let Some(set) = &self.texture_set {
                 write_set(set).finish_destroyed_samplers(due_samplers);
             }
-        }
-        for (_, buffer) in staging {
-            self.allocator.destroy_buffer(buffer);
         }
         for item in due {
             self.release(item);
@@ -503,6 +522,7 @@ impl VkHost {
             unsafe { self.context.device.destroy_query_pool(pool, None) };
         }
         self.reclaim_due_command_pools(completed);
+        self.staging_pool.reclaim(&self.allocator, completed);
     }
 
     pub(super) fn release_root(&self, item: RetiredRoot<SignaturePayload, VkPipeline>) {
@@ -1237,10 +1257,7 @@ impl Drop for VkHost {
                 .into_iter()
                 .map(Retired::Fence),
         );
-        let mut staging: Vec<Buffer> = std::mem::take(&mut submission.staging_retired)
-            .into_iter()
-            .map(|(_, buffer)| buffer)
-            .collect();
+        let mut staging: Vec<Buffer> = Vec::new();
         for entry_arc in self
             .lists
             .get_mut()
@@ -1251,6 +1268,7 @@ impl Drop for VkHost {
             staging.extend(entry.staging.drain(..));
         }
         self.command_pools.destroy_all(&*self.context.device);
+        self.staging_pool.destroy_all(&self.allocator);
         let roots = self
             .roots
             .get_mut()
