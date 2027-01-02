@@ -982,6 +982,35 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
     // Finished command pools are kept for the next list and their totals only
     // grow, so they are checked by themselves: without a list, every live pool
     // is kept or waits for the GPU.
+    // Before trimming retained empty allocator blocks, live allocations,
+    // requested bytes, and used bytes must already be back at baseline.
+    let before_trim = host.memory_stats().unwrap();
+    for (name, end_kind, base_kind) in [
+        ("device", before_trim.device, baseline.device),
+        ("upload", before_trim.upload, baseline.upload),
+        ("readback", before_trim.readback, baseline.readback),
+        (
+            "device_host_coherent",
+            before_trim.device_host_coherent,
+            baseline.device_host_coherent,
+        ),
+    ] {
+        assert_eq!(
+            end_kind.live_allocations, base_kind.live_allocations,
+            "{name} live_allocations"
+        );
+        assert_eq!(
+            end_kind.bytes_requested, base_kind.bytes_requested,
+            "{name} bytes_requested"
+        );
+        assert_eq!(
+            end_kind.used_bytes, base_kind.used_bytes,
+            "{name} used_bytes"
+        );
+    }
+    // Trim retained empty blocks so block counts and reserved block bytes must
+    // return to exact baseline (no hardcoded per-device memory-type cap).
+    host.allocator.free_empty_blocks();
     let end = host.memory_stats().unwrap();
     assert_eq!(end.command_pools_held, 0);
     assert_pools_add_up(&end);

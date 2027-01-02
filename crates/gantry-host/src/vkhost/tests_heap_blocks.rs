@@ -16,7 +16,7 @@ const WRITERS: u64 = 8;
 const ROUNDS: u64 = 400;
 
 fn heaps() -> (Arc<Heaps<u32>>, [DescriptorHeapId; 2]) {
-    let mut heaps = Heaps::new();
+    let mut heaps = Heaps::<u32>::new();
     let desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 3 * RECORD_BLOCK as u32);
     let ids = [(); 2].map(|()| heaps.insert(Heap::new(desc, None, 0)));
     (Arc::new(heaps), ids)
@@ -119,5 +119,53 @@ fn copies_that_cross_each_other_neither_wait_for_good_nor_mix() {
     for range in ranges {
         let records = heaps.blocks(&[range], &[]).expect("blocks").records(&range);
         assert!(records.windows(2).all(|pair| pair[0] == pair[1]), "mixed");
+    }
+}
+
+#[test]
+fn empty_single_dedup_and_many_blocks_work_without_btreemap() {
+    let mut heaps = Heaps::<u32>::new();
+    let desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 6 * RECORD_BLOCK as u32);
+    let a = heaps.insert(Heap::new(desc, None, 0));
+    let b = heaps.insert(Heap::new(desc, None, 0));
+    let block = RECORD_BLOCK as u32;
+
+    // 0 blocks fast path.
+    let _empty = heaps.blocks(&[], &[]).expect("empty blocks");
+
+    // Single block referenced by both reads and writes (self-copy): promoted to Write.
+    let r0 = DescriptorRange::new(a, 2, 4);
+    let r1 = DescriptorRange::new(a, 8, 4);
+    let src = [tagged(10), tagged(11), tagged(12), tagged(13)];
+    {
+        let mut held = heaps.blocks(&[r0], &[r1]).expect("single block rw");
+        held.store(a, r1.first, &src);
+        assert_eq!(held.records(&r1), src);
+    }
+
+    // Unsorted multi-heap request spanning > LINEAR_SEARCH_LIMIT (6+ distinct blocks)
+    // exercises sort_unstable, dedup with read+write promotion, and binary_search_by_key.
+    let read_ranges = [
+        DescriptorRange::new(b, 5 * block + 1, 2),
+        DescriptorRange::new(a, 3 * block + 1, 2),
+        DescriptorRange::new(b, 1 * block + 1, 2),
+        DescriptorRange::new(a, 0 * block + 1, 2),
+    ];
+    let write_ranges = [
+        DescriptorRange::new(b, 5 * block + 4, 2), // overlaps read block (b, 5) -> promoted to Write
+        DescriptorRange::new(a, 4 * block + 1, 2),
+        DescriptorRange::new(b, 2 * block + 1, 2),
+        DescriptorRange::new(a, 3 * block + 4, 2), // overlaps read block (a, 3) -> promoted to Write
+    ];
+    let mut held = heaps
+        .blocks(&read_ranges, &write_ranges)
+        .expect("many blocks");
+    for (idx, range) in write_ranges.iter().enumerate() {
+        let recs = [tagged(100 + idx as u64), tagged(200 + idx as u64)];
+        held.store(range.heap, range.first, &recs);
+        assert_eq!(held.records(range), recs);
+    }
+    for range in &read_ranges {
+        assert_eq!(held.records(range), vec![None, None]);
     }
 }

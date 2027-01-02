@@ -61,14 +61,21 @@ impl Ranges {
             }
             let pad = offset - start;
             let tail = end_limit - end;
-            let mut pieces = Vec::with_capacity(2);
-            if pad > 0 {
-                pieces.push((start, pad));
+            match (pad > 0, tail > 0) {
+                (false, false) => {
+                    self.free.remove(index);
+                }
+                (true, false) => {
+                    self.free[index] = (start, pad);
+                }
+                (false, true) => {
+                    self.free[index] = (end, tail);
+                }
+                (true, true) => {
+                    self.free[index] = (start, pad);
+                    self.free.insert(index + 1, (end, tail));
+                }
             }
-            if tail > 0 {
-                pieces.push((end, tail));
-            }
-            self.free.splice(index..=index, pieces);
             return Some(offset);
         }
         None
@@ -275,25 +282,97 @@ pub(crate) fn compute_block_size(size: u64, max_block: u64, heap_size: u64) -> u
     }
 }
 
+/// Maximum number of empty `VkDeviceMemory` blocks retained per
+/// `(MemoryKind, Placement, memory_type_index)` to avoid repeated WDDM
+/// allocate/free spikes across bursts.
+const MAX_CACHED_EMPTY_BLOCKS: usize = 2;
+
+/// Decide which empty block to free when `freed_index` (of size `freed_size`)
+/// becomes empty.
+///
+/// `other_empty` yields `(index, size)` for every *other* empty block sharing
+/// the same `(MemoryKind, Placement, memory_type_index)`. Up to
+/// [`MAX_CACHED_EMPTY_BLOCKS`] empty blocks are retained; above that cap, the
+/// smallest block is evicted (breaking ties in favor of evicting `freed_index`
+/// so already-cached blocks stay hot).
+fn select_empty_block_eviction(
+    other_empty: impl IntoIterator<Item = (usize, u64)>,
+    freed_index: usize,
+    freed_size: u64,
+) -> Option<usize> {
+    let mut count = 0usize;
+    let mut smallest: Option<(usize, u64)> = None;
+    for (index, size) in other_empty {
+        count += 1;
+        let is_smaller = match smallest {
+            None => true,
+            Some((_, best_size)) => size < best_size,
+        };
+        if is_smaller {
+            smallest = Some((index, size));
+        }
+    }
+    if count < MAX_CACHED_EMPTY_BLOCKS {
+        return None;
+    }
+    match smallest {
+        Some((index, size)) if size < freed_size => Some(index),
+        _ => Some(freed_index),
+    }
+}
+
+/// Allocate a block of `planned` bytes, trimming cached empty blocks on OOM
+/// before retrying `planned` and finally falling back to `size`.
+fn allocate_with_trim<T>(
+    planned: u64,
+    size: u64,
+    mut allocate: impl FnMut(u64) -> Result<T, vk::Result>,
+    mut trim_type: impl FnMut() -> bool,
+    mut trim_all: impl FnMut() -> bool,
+) -> Result<(T, u64), vk::Result> {
+    let is_oom = |error: vk::Result| {
+        matches!(
+            error,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        )
+    };
+    let mut last_err = match allocate(planned) {
+        Ok(memory) => return Ok((memory, planned)),
+        Err(error) if !is_oom(error) => return Err(error),
+        Err(error) => error,
+    };
+    if trim_type() {
+        match allocate(planned) {
+            Ok(memory) => return Ok((memory, planned)),
+            Err(error) if !is_oom(error) => return Err(error),
+            Err(error) => last_err = error,
+        }
+    }
+    if trim_all() {
+        match allocate(planned) {
+            Ok(memory) => return Ok((memory, planned)),
+            Err(error) if !is_oom(error) => return Err(error),
+            Err(error) => last_err = error,
+        }
+    }
+    if planned > size {
+        return allocate(size).map(|memory| (memory, size));
+    }
+    Err(last_err)
+}
+
 /// Allocate a block of `planned` bytes, or of exactly `size` bytes when the
 /// device has no room for the larger one. Returns the memory and its size.
 ///
 /// The planned size only saves later calls, so it must not make a request fail
 /// that would fit by itself: a device close to its limit is where this matters.
+#[cfg(test)]
 fn allocate_or_exact<T>(
     planned: u64,
     size: u64,
-    mut allocate: impl FnMut(u64) -> Result<T, vk::Result>,
+    allocate: impl FnMut(u64) -> Result<T, vk::Result>,
 ) -> Result<(T, u64), vk::Result> {
-    match allocate(planned) {
-        Ok(memory) => Ok((memory, planned)),
-        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)
-            if planned > size =>
-        {
-            allocate(size).map(|memory| (memory, size))
-        }
-        Err(error) => Err(error),
-    }
+    allocate_with_trim(planned, size, allocate, || false, || false)
 }
 
 /// Discover whether the device exposes any
@@ -415,6 +494,16 @@ impl MemoryLedger {
             entry.block_count = entry.block_count.saturating_sub(1);
             entry.block_bytes = entry.block_bytes.saturating_sub(block_bytes);
         }
+    }
+
+    pub(crate) fn record_block_freed(&self, kind: MemoryKind, block_bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = state.kind_mut(kind);
+        entry.block_count = entry.block_count.saturating_sub(1);
+        entry.block_bytes = entry.block_bytes.saturating_sub(block_bytes);
     }
 
     pub(crate) fn record_imported_host_created(&self, raw_memory: u64, bytes: u64) {
@@ -614,11 +703,22 @@ struct Block {
     mapped: Option<u64>,
 }
 
+impl Block {
+    fn is_empty(&self) -> bool {
+        self.ranges.free_ranges() == 1 && self.ranges.largest() == self.size
+    }
+}
+
 /// Suballocating device-memory pool.
 ///
-/// Blocks are never freed implicitly; [`Allocator::free`] returns ranges and
-/// drops a block once it is empty again. It owns its device handle, so it can
-/// outlive any borrow of [`Context`](crate::context::Context) and be shared between threads.
+/// Up to `MAX_CACHED_EMPTY_BLOCKS` empty blocks are retained per
+/// `(MemoryKind, Placement, memory_type_index)` to avoid repeated driver
+/// allocate/free spikes. Cached empty blocks are trimmed automatically on OOM,
+/// and `Drop` frees only empty blocks (non-empty blocks are left untouched so
+/// live handles are never freed out from under them). It owns its device
+/// handle, so it can outlive any borrow of [`Context`](crate::context::Context)
+/// and be shared between threads. Callers using `Allocator` standalone must
+/// ensure the device is idle and `Allocator` drops before `Context`.
 pub struct Allocator {
     device: Arc<ash::Device>,
     mem: vk::PhysicalDeviceMemoryProperties,
@@ -791,22 +891,28 @@ impl Allocator {
         // Grow blocks with demand: a 64 KiB request should not reserve 64 MiB,
         // and growth must not exceed the backing heap (e.g. a small BAR window).
         let planned = compute_block_size(size, kind.block_size(), heap_size);
-        let (memory, block_size) = allocate_or_exact(planned, size, |block_size| {
-            // Every block is device-addressable: buffers are created with
-            // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
-            // `Context` enables `bufferDeviceAddress` for this reason.
-            let mut address_flags = vk::MemoryAllocateFlagsInfo::default()
-                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            unsafe {
-                self.device.allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(block_size)
-                        .memory_type_index(type_index)
-                        .push_next(&mut address_flags),
-                    None,
-                )
-            }
-        })?;
+        let (memory, block_size) = allocate_with_trim(
+            planned,
+            size,
+            |block_size| {
+                // Every block is device-addressable: buffers are created with
+                // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
+                // `Context` enables `bufferDeviceAddress` for this reason.
+                let mut address_flags = vk::MemoryAllocateFlagsInfo::default()
+                    .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                unsafe {
+                    self.device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(block_size)
+                            .memory_type_index(type_index)
+                            .push_next(&mut address_flags),
+                        None,
+                    )
+                }
+            },
+            || self.trim_empty_blocks(Some(type_index)) > 0,
+            || self.trim_empty_blocks(None) > 0,
+        )?;
         let mapped = if self.mem.memory_types[type_index as usize]
             .property_flags
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
@@ -869,11 +975,12 @@ impl Allocator {
         })
     }
 
-    /// Return an allocation; the block is released when it becomes empty.
+    /// Return an allocation; up to `MAX_CACHED_EMPTY_BLOCKS` empty blocks per
+    /// `(MemoryKind, Placement, memory_type_index)` are retained for reuse.
     ///
     /// Blocks keep their index while any allocation is live, so the list never
-    /// shifts underneath a [`Buffer`] or [`Image`]; an emptied block is simply
-    /// destroyed in place.
+    /// shifts underneath a [`Buffer`] or [`Image`]; an evicted empty block is
+    /// destroyed outside the allocator lock.
     pub fn free(&self, allocation: Allocation) {
         let _ = self.free_and_return_meta(allocation);
     }
@@ -886,7 +993,8 @@ impl Allocator {
             return None;
         }
         let mut blocks = self.blocks.lock().expect("allocator poisoned");
-        let slot = blocks.get_mut(allocation.block as usize)?;
+        let block_index = allocation.block as usize;
+        let slot = blocks.get_mut(block_index)?;
         let block = slot.as_mut()?;
         if block.memory != allocation.memory {
             return None;
@@ -910,32 +1018,93 @@ impl Allocator {
                 is_staging_or_upload: false,
             });
         let kind = block.kind;
-        let empty = block.ranges.free_ranges() == 1 && block.ranges.largest() == block.size;
-        let freed_block_bytes = empty.then_some(block.size);
+        let placement = block.placement;
+        let type_index = block.type_index;
+        let block_size = block.size;
+        let empty = block.is_empty();
+        let evicted = if empty {
+            let victim = select_empty_block_eviction(
+                blocks.iter().enumerate().filter_map(|(idx, slot)| {
+                    if idx == block_index {
+                        return None;
+                    }
+                    let other = slot.as_ref()?;
+                    if other.kind == kind
+                        && other.placement == placement
+                        && other.type_index == type_index
+                        && other.is_empty()
+                    {
+                        Some((idx, other.size))
+                    } else {
+                        None
+                    }
+                }),
+                block_index,
+                block_size,
+            );
+            victim.and_then(|idx| blocks[idx].take())
+        } else {
+            None
+        };
+        if let Some(evicted) = &evicted {
+            self.retired.free_block(evicted.memory.as_raw());
+        }
+        let freed_block_bytes = evicted.as_ref().map(|evicted| evicted.size);
+        let evicted_kind = evicted.as_ref().map(|evicted| evicted.kind);
+        debug_assert!(evicted_kind.is_none() || evicted_kind == Some(kind));
         self.ledger.record_subfree(
             kind,
             meta.requested_bytes,
             allocation.size,
             freed_block_bytes,
         );
-        let emptied = empty
-            .then(|| blocks[allocation.block as usize].take())
-            .flatten();
-        if let Some(block) = &emptied {
-            self.retired.free_block(block.memory.as_raw());
-        }
-        // No list names the block any more, so the driver can take its time
-        // without every other thread waiting for the lock.
+        // No list names the evicted block any more, so the driver can take its
+        // time without every other thread waiting for the lock.
         drop(blocks);
-        if let Some(block) = emptied {
-            unsafe {
-                if block.mapped.is_some() {
-                    self.device.unmap_memory(block.memory);
-                }
-                self.device.free_memory(block.memory, None);
-            }
+        if let Some(block) = evicted {
+            self.release_block(block);
         }
         Some(meta)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_empty_blocks(&self) -> usize {
+        self.trim_empty_blocks(None)
+    }
+
+    fn trim_empty_blocks(&self, only_type: Option<u32>) -> usize {
+        let drained = {
+            let mut blocks = self.blocks.lock().expect("allocator poisoned");
+            let mut drained = Vec::new();
+            for slot in blocks.iter_mut() {
+                let matches = slot.as_ref().is_some_and(|block| {
+                    block.is_empty()
+                        && only_type.is_none_or(|type_index| block.type_index == type_index)
+                });
+                if matches {
+                    if let Some(block) = slot.take() {
+                        self.retired.free_block(block.memory.as_raw());
+                        self.ledger.record_block_freed(block.kind, block.size);
+                        drained.push(block);
+                    }
+                }
+            }
+            drained
+        };
+        let count = drained.len();
+        for block in drained {
+            self.release_block(block);
+        }
+        count
+    }
+
+    fn release_block(&self, block: Block) {
+        unsafe {
+            if block.mapped.is_some() {
+                self.device.unmap_memory(block.memory);
+            }
+            self.device.free_memory(block.memory, None);
+        }
     }
 
     /// Bytes reserved from the driver, and bytes handed out.
@@ -975,6 +1144,25 @@ impl Allocator {
             .iter()
             .flatten()
             .count()
+    }
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        let blocks = std::mem::take(
+            self.blocks
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for block in blocks.into_iter().flatten() {
+            // Only release empty cached blocks; non-empty blocks may still be
+            // bound to live buffers/images on early error exits.
+            if block.is_empty() {
+                self.retired.free_block(block.memory.as_raw());
+                self.ledger.record_block_freed(block.kind, block.size);
+                self.release_block(block);
+            }
+        }
     }
 }
 
@@ -1619,6 +1807,195 @@ mod tests {
         // 5. Missing HOST_COHERENT bit -> must not match.
         let non_coherent = make_props(&[(8 << 30, hd)], &[(0, d | hv)]);
         assert_eq!(device_host_coherent_info(&non_coherent), None);
+    }
+
+    #[test]
+    fn alloc_in_place_covers_all_four_split_cases() {
+        // 1. Exact consumption (no pad, no tail): removes range.
+        let mut ranges = Ranges::new(64);
+        assert_eq!(ranges.alloc(64, 1), Some(0));
+        assert_eq!(ranges.free_ranges(), 0);
+        assert_eq!(ranges.free_bytes(), 0);
+
+        // 2. Tail only (no pad, tail > 0): replaces range in place.
+        let mut ranges = Ranges::new(100);
+        assert_eq!(ranges.alloc(24, 1), Some(0));
+        assert_eq!(ranges.free_ranges(), 1);
+        assert_eq!(ranges.free, vec![(24, 76)]);
+
+        // 3. Pad only (pad > 0, no tail): shrinks range in place.
+        let mut ranges = Ranges::new(128);
+        assert_eq!(ranges.alloc(64, 64), Some(0));
+        assert_eq!(ranges.alloc(30, 1), Some(64));
+        // Free 64..94 -> gap is 64..128 (64 bytes). Requesting 32 bytes aligned to 96 leaves 64..96 pad and no tail.
+        assert_eq!(ranges.alloc(32, 32), Some(96));
+        assert_eq!(ranges.free_ranges(), 1);
+        assert_eq!(ranges.free, vec![(94, 2)]);
+
+        // 4. Both pad and tail (pad > 0, tail > 0): shrinks and inserts tail after it.
+        let mut ranges = Ranges::new(256);
+        assert_eq!(ranges.alloc(10, 1), Some(0));
+        assert_eq!(ranges.alloc(32, 64), Some(64));
+        assert_eq!(ranges.free_ranges(), 2);
+        assert_eq!(ranges.free, vec![(10, 54), (96, 160)]);
+        assert_eq!(ranges.free_bytes(), 214);
+    }
+
+    #[test]
+    fn empty_block_eviction_retains_cap_and_prefers_larger_blocks() {
+        let mib = 1u64 << 20;
+        // Fewer than MAX_CACHED_EMPTY_BLOCKS other empty blocks: retain.
+        assert_eq!(select_empty_block_eviction([], 0, mib), None);
+        assert_eq!(select_empty_block_eviction([(0, mib)], 1, mib), None);
+
+        // At cap with equal-sized cached blocks: evict the newly emptied block.
+        assert_eq!(
+            select_empty_block_eviction([(0, 64 * mib), (1, 64 * mib)], 2, 64 * mib),
+            Some(2)
+        );
+
+        // At cap with smaller cached blocks: evict the smallest cached block so
+        // the larger newly emptied block stays cached.
+        assert_eq!(
+            select_empty_block_eviction([(0, 4 * mib), (1, mib)], 2, 64 * mib),
+            Some(1)
+        );
+
+        // At cap with larger cached blocks: evict the smaller newly emptied block.
+        assert_eq!(
+            select_empty_block_eviction([(0, 64 * mib), (1, 16 * mib)], 2, mib),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn allocate_with_trim_reclaims_cached_blocks_on_oom() {
+        use std::cell::Cell;
+
+        let kib = 1u64 << 10;
+        let freed_type = Cell::new(false);
+        let freed_all = Cell::new(false);
+        let mut tried = Vec::new();
+        // OOM until same-type cache is trimmed: retries `planned` and succeeds
+        // without touching other types or shrinking to `size`.
+        let got = allocate_with_trim(
+            1024 * kib,
+            128 * kib,
+            |bytes| {
+                tried.push(bytes);
+                if freed_type.get() {
+                    Ok(bytes)
+                } else {
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                }
+            },
+            || {
+                freed_type.set(true);
+                true
+            },
+            || {
+                freed_all.set(true);
+                true
+            },
+        );
+        assert_eq!(got, Ok((1024 * kib, 1024 * kib)));
+        assert_eq!(tried, [1024 * kib, 1024 * kib]);
+        assert!(freed_type.get());
+        assert!(!freed_all.get());
+
+        // Same-type trim is not enough (shared heap pressure): trims all types
+        // and retries `planned`.
+        let freed_type = Cell::new(false);
+        let freed_all = Cell::new(false);
+        let mut tried = Vec::new();
+        let got = allocate_with_trim(
+            1024 * kib,
+            128 * kib,
+            |bytes| {
+                tried.push(bytes);
+                if freed_all.get() {
+                    Ok(bytes)
+                } else {
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                }
+            },
+            || {
+                freed_type.set(true);
+                false
+            },
+            || {
+                freed_all.set(true);
+                true
+            },
+        );
+        assert_eq!(got, Ok((1024 * kib, 1024 * kib)));
+        assert_eq!(tried, [1024 * kib, 1024 * kib]);
+        assert!(freed_type.get());
+        assert!(freed_all.get());
+
+        // Non-OOM errors never trigger trimming.
+        let trimmed = Cell::new(false);
+        let got = allocate_with_trim(
+            1024 * kib,
+            128 * kib,
+            |_| Err::<u64, _>(vk::Result::ERROR_DEVICE_LOST),
+            || {
+                trimmed.set(true);
+                true
+            },
+            || {
+                trimmed.set(true);
+                true
+            },
+        );
+        assert_eq!(got, Err(vk::Result::ERROR_DEVICE_LOST));
+        assert!(!trimmed.get());
+
+        // Even after trimming everything, falls back to exact `size` once.
+        let mut tried = Vec::new();
+        let got = allocate_with_trim(
+            1024 * kib,
+            128 * kib,
+            |bytes| {
+                tried.push(bytes);
+                if bytes == 128 * kib {
+                    Ok(bytes)
+                } else {
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                }
+            },
+            || true,
+            || true,
+        );
+        assert_eq!(got, Ok((128 * kib, 128 * kib)));
+        assert_eq!(tried, [1024 * kib, 1024 * kib, 1024 * kib, 128 * kib]);
+    }
+
+    #[test]
+    fn memory_ledger_tracks_retained_empty_block_and_explicit_free() {
+        let ledger = MemoryLedger::new();
+        ledger.record_suballoc(MemoryKind::Upload, 4_096, 4_096, Some(65_536));
+        // Free suballocation while retaining the empty block: live/used return
+        // to zero while block_count/block_bytes remain reserved.
+        ledger.record_subfree(MemoryKind::Upload, 4_096, 4_096, None);
+        let retained = ledger.snapshot();
+        assert_eq!(retained.upload.live_allocations, 0);
+        assert_eq!(retained.upload.bytes_requested, 0);
+        assert_eq!(retained.upload.used_bytes, 0);
+        assert_eq!(retained.upload.block_count, 1);
+        assert_eq!(retained.upload.block_bytes, 65_536);
+
+        // Reusing the retained block increments live/used without adding a block.
+        ledger.record_suballoc(MemoryKind::Upload, 1_024, 1_024, None);
+        let reused = ledger.snapshot();
+        assert_eq!(reused.upload.live_allocations, 1);
+        assert_eq!(reused.upload.block_count, 1);
+        assert_eq!(reused.upload.block_bytes, 65_536);
+
+        // Free suballocation and explicitly release the empty block (trim/Drop).
+        ledger.record_subfree(MemoryKind::Upload, 1_024, 1_024, None);
+        ledger.record_block_freed(MemoryKind::Upload, 65_536);
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
     }
 
     #[test]

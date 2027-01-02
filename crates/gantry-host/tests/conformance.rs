@@ -4555,12 +4555,12 @@ fn initial_texture_transitions_are_batched_into_one_submission() {
         .unwrap();
     assert_eq!(vk.pending_texture_transitions(), 0);
 
-    // `submit` flushes before it submits: one for the textures, one for it.
+    // `submit` prepends queued transitions as element 0 of its single batch.
     let queued: Vec<_> = (0..3).map(|_| vk.create_texture(&desc).unwrap()).collect();
     let list = vk.create_command_list(CommandListKind::Compute).unwrap();
     vk.begin_command_list(list).unwrap();
-    // The barrier names the layout the flush leaves each image in; the
-    // validation layer checks it at submit.
+    // The barrier names the layout the prepended transition leaves each image in;
+    // the validation layer checks it at submit.
     vk.barriers(
         list,
         &queued
@@ -4579,19 +4579,19 @@ fn initial_texture_transitions_are_batched_into_one_submission() {
     vk.end_command_list(list).unwrap();
     let base = vk.submission_count();
     vk.submit(&SubmitDesc::new(&[list])).unwrap();
-    assert_eq!(vk.submission_count(), base + 2);
+    assert_eq!(vk.submission_count(), base + 1);
     assert_eq!(vk.pending_texture_transitions(), 0);
     vk.wait_idle().unwrap();
-    assert_eq!(vk.submission_count(), base + 2);
+    assert_eq!(vk.submission_count(), base + 1);
 
-    // A signal-only submit is a submit too, and flushes the same way.
+    // A signal-only submit merges queued transitions into the same submit too.
     let fence = vk.create_fence(0).unwrap();
     let more: Vec<_> = (0..2).map(|_| vk.create_texture(&desc).unwrap()).collect();
     assert_eq!(vk.pending_texture_transitions(), 2);
     let base = vk.submission_count();
     vk.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
         .unwrap();
-    assert_eq!(vk.submission_count(), base + 2);
+    assert_eq!(vk.submission_count(), base + 1);
     vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
     assert_eq!(vk.pending_texture_transitions(), 0);
 

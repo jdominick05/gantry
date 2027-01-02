@@ -1035,7 +1035,6 @@ fn print_table_header(isolated: bool) {
 }
 
 struct DeviceHarness {
-    context: Context,
     dev_name: String,
     driver_version: u32,
     hw_ftz_supported: bool,
@@ -1052,6 +1051,9 @@ struct DeviceHarness {
     readback: gantry_host::resources::Buffer,
     pipe_layout: vk::PipelineLayout,
     push_bytes: Vec<u8>,
+    /// Declared last so `allocator` drops (and frees cached empty blocks)
+    /// before `Context`'s drop destroys the device.
+    context: Context,
 }
 
 impl DeviceHarness {

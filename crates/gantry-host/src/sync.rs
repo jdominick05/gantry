@@ -207,6 +207,11 @@ impl Frames {
     /// it, with `waits` and `signals` plus the timeline signal. Returns the
     /// new timeline value.
     ///
+    /// When a previous submission on this timeline exists, this waits on it at
+    /// `ALL_COMMANDS` so back-to-back submissions that reuse cached allocator
+    /// `VkDeviceMemory` blocks remain ordered in the queue domain (avoiding
+    /// `SYNC-HAZARD-*` validation errors after a host-only timeline wait).
+    ///
     /// [`submit`](Self::submit) is the usual entry point; this exists for
     /// wrappers that own the recording lifetime and call
     /// `end_command_buffer` themselves.
@@ -222,7 +227,21 @@ impl Frames {
 
         // The value is only committed after the submit succeeds; otherwise a
         // later wait for it would never be signalled.
+        let prev = self.timeline.value();
         let value = self.timeline.next();
+        let mut all_waits = waits.to_vec();
+        if prev > 0
+            && !all_waits
+                .iter()
+                .any(|w| w.semaphore == self.timeline.semaphore && w.value >= prev)
+        {
+            all_waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.timeline.semaphore)
+                    .value(prev)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+            );
+        }
         let mut all_signals = signals.to_vec();
         all_signals.push(
             vk::SemaphoreSubmitInfo::default()
@@ -233,7 +252,7 @@ impl Frames {
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let submit = vk::SubmitInfo2::default()
             .command_buffer_infos(&commands)
-            .wait_semaphore_infos(waits)
+            .wait_semaphore_infos(&all_waits)
             .signal_semaphore_infos(&all_signals);
         unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null())? };
         self.timeline.commit(value);

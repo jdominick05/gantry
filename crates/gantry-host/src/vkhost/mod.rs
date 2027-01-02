@@ -1129,15 +1129,16 @@ impl VkHost {
     }
 
     /// How many submissions the host itself has made to the queue (its
-    /// timeline's value): every `submit`, plus the internal ones that flush
-    /// queued texture transitions and that wait on or signal a swapchain.
+    /// timeline's value): every `submit` (which merges queued initial texture
+    /// transitions as element 0), plus standalone flushes for `wait_idle`,
+    /// `destroy_texture`, and fenced sparse binds, and swapchain waits/signals.
     pub fn submission_count(&self) -> u64 {
         self.submission().timeline.value()
     }
 
     /// How many new textures still wait for their first layout transition,
-    /// which the next `submit`, `wait_idle` or `destroy_texture` submits for
-    /// all of them in one command buffer.
+    /// which the next `submit` prepends to its command buffers and `wait_idle`,
+    /// `destroy_texture` or fenced sparse binds submit standalone.
     pub fn pending_texture_transitions(&self) -> usize {
         self.submission().pending_transitions.len()
     }
