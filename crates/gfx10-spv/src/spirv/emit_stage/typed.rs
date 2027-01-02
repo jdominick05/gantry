@@ -673,14 +673,15 @@ impl StageEmit<'_> {
             what: "buffer store helper",
         })?;
         if row.component_align_bytes() < 4 {
+            debug_assert!(bytes == 4 || bytes == 8);
             debug_assert!(dwords.len() <= 2);
-            let half_store_fn =
-                self.unaligned_half_store_fn
-                    .ok_or(ShaderError::Unsupported {
-                        offset: at,
-                        what: "unaligned half store helper",
-                    })?;
-            let (_, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+            let wide_store_fn = self
+                .unaligned_wide_store_fn
+                .ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "unaligned wide store helper",
+                })?;
+            let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
             let unaligned = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
             let is_aligned = writer.id();
             writer.op(OP_LOGICAL_NOT, &[self.bool_type, is_aligned, unaligned]);
@@ -705,18 +706,23 @@ impl StageEmit<'_> {
                 }
             }
             let dw1 = dwords.get(1).copied().unwrap_or(self.zero);
-            let half_count = self.k((dwords.len() * 2) as u32, at)?;
+            let is_8b = if bytes == 8 {
+                self.true_id
+            } else {
+                self.false_id
+            };
             let out = writer.id();
             writer.op(
                 OP_FUNCTION_CALL,
                 &[
                     self.void_type,
                     out,
-                    half_store_fn,
-                    address,
+                    wide_store_fn,
+                    word0,
+                    byte_in_word,
                     dwords[0],
                     dw1,
-                    half_count,
+                    is_8b,
                     unaligned_allow,
                 ],
             );
@@ -1180,24 +1186,35 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    /// Shared guarded loop helper writing `half_count` (1, 2, or 4)
-    /// consecutive 16-bit halves starting at `address` via a single call to
-    /// `phys_subword_stores[1]`. Keeping the loop inside one helper avoids
-    /// duplicating atomic CAS loops at every typed-buffer store site and
-    /// prevents compiler compile-time blow-up when helper calls are inlined.
-    pub(super) fn unaligned_half_store_helper(
+    /// Loop-free (2 flat single-dword CAS loops) guarded helper for unaligned
+    /// 4-byte and 8-byte typed-buffer stores where the caller guarantees
+    /// `byte_in_word` is in `1..=3` whenever `allowed == true`.
+    ///
+    /// Writes the head partial dword at `word0` with one atomic CAS RMW,
+    /// writes the middle full aligned dword at `word0 + 4` with a plain
+    /// `OpStore` when `is_8b` is true, and writes the tail partial dword at
+    /// `word0 + (is_8b ? 8 : 4)` with a second flat atomic CAS RMW.
+    /// Avoiding nested loops or calls into `subword_store_helper` keeps driver
+    /// shader compile time and memory flat across multi-store shaders.
+    pub(super) fn unaligned_wide_store_helper(
         &self,
         writer: &mut Writer,
         function: u32,
         ty: u32,
-        sub2_fn: u32,
     ) -> Result<(), ShaderError> {
         let u = self.u32_type;
+        let u64_ty = self.u64_type;
+        let b = self.bool_type;
         let at = 0;
-        let two = self.k(2, at)?;
-        let four = self.k(4, at)?;
-        let mask_ffff = self.k(0xFFFF, at)?;
-        let two64 = *self.u64_constants.get(&2).ok_or(ShaderError::Unsupported {
+        let three = self.k(3, at)?;
+        let thirty_two = self.k(32, at)?;
+        let scope = self.k(SCOPE_DEVICE, at)?;
+        let semantics = self.k(MEMORY_SEMANTICS_RELAXED, at)?;
+        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer access size",
+        })?;
+        let eight64 = *self.u64_constants.get(&8).ok_or(ShaderError::Unsupported {
             offset: at,
             what: "buffer access size",
         })?;
@@ -1209,69 +1226,86 @@ impl StageEmit<'_> {
             writer.op(OP_FUNCTION_PARAMETER, &[pty, id]);
             id
         };
-        let address = param(self.u64_type);
+        let word0 = param(u64_ty);
+        let byte_in_word = param(u);
         let dw0 = param(u);
         let dw1 = param(u);
-        let half_count = param(u);
-        let allowed = param(self.bool_type);
+        let is_8b = param(b);
+        let allowed = param(b);
 
         let entry = writer.id();
-        let loop_pre = writer.id();
-        let loop_header = writer.id();
-        let loop_body = writer.id();
-        let loop_cont = writer.id();
-        let loop_merge = writer.id();
+        let store_blk = writer.id();
+        let mid_check_blk = writer.id();
+        let mid_blk = writer.id();
+        let mid_merge = writer.id();
         let merge = writer.id();
 
         writer.op(OP_LABEL, &[entry]);
         writer.op(OP_SELECTION_MERGE, &[merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[allowed, loop_pre, merge]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store_blk, merge]);
 
-        writer.op(OP_LABEL, &[loop_pre]);
-        writer.op(OP_BRANCH, &[loop_header]);
-
-        writer.op(OP_LABEL, &[loop_header]);
-        let j = writer.id();
-        let j_next = writer.id();
-        let half_addr = writer.id();
-        let half_addr_next = writer.id();
-        writer.op(OP_PHI, &[u, j, self.zero, loop_pre, j_next, loop_cont]);
-        writer.op(
-            OP_PHI,
-            &[
-                self.u64_type,
-                half_addr,
-                address,
-                loop_pre,
-                half_addr_next,
-                loop_cont,
-            ],
+        writer.op(OP_LABEL, &[store_blk]);
+        let shift = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte_in_word, three);
+        let inv_shift = self.binary(writer, OP_I_SUB, thirty_two, shift);
+        let one_shifted = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, shift);
+        let head_keep = self.binary(writer, OP_I_SUB, one_shifted, self.one);
+        let tail_keep = writer.id();
+        writer.op(OP_NOT, &[u, tail_keep, head_keep]);
+        let head_insert = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, dw0, shift);
+        let ptr0 = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, ptr0, word0]);
+        emit_cas_rmw(
+            writer,
+            u,
+            b,
+            ptr0,
+            store_blk,
+            head_keep,
+            head_insert,
+            scope,
+            semantics,
         );
-        let more = self.compare(writer, OP_U_LESS_THAN, j, half_count);
-        writer.op(OP_LOOP_MERGE, &[loop_merge, loop_cont, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[more, loop_body, loop_merge]);
+        // Capture current block via a dummy branch so `mid_merge`'s CAS phi
+        // predecessor is named accurately.
+        writer.op(OP_BRANCH, &[mid_check_blk]);
 
-        writer.op(OP_LABEL, &[loop_body]);
-        let hi_dw = self.compare(writer, OP_U_GREATER_THAN_EQUAL, j, two);
-        let dw = self.select(writer, u, hi_dw, dw1, dw0);
-        let odd = self.binary(writer, OP_BITWISE_AND, j, self.one);
-        let shift = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, odd, four);
-        let shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, dw, shift);
-        let half_val = self.binary(writer, OP_BITWISE_AND, shifted, mask_ffff);
-        let (hw, hb) = self.split_phys_byte_address(writer, half_addr, at)?;
-        let out = writer.id();
+        writer.op(OP_LABEL, &[mid_check_blk]);
+        let addr4 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr4, word0, four64]);
+        writer.op(OP_SELECTION_MERGE, &[mid_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_8b, mid_blk, mid_merge]);
+
+        writer.op(OP_LABEL, &[mid_blk]);
+        let mid_lo = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, dw0, inv_shift);
+        let mid_hi = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, dw1, shift);
+        let mid_val = self.binary(writer, OP_BITWISE_OR, mid_lo, mid_hi);
+        let mid_ptr = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, mid_ptr, addr4]);
+        writer.op(OP_STORE, &[mid_ptr, mid_val, MEMORY_ACCESS_ALIGNED, 4]);
+        writer.op(OP_BRANCH, &[mid_merge]);
+
+        writer.op(OP_LABEL, &[mid_merge]);
+        let addr8 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr8, word0, eight64]);
+        let tail_addr = self.select(writer, u64_ty, is_8b, addr8, addr4);
+        let tail_src = self.select(writer, u, is_8b, dw1, dw0);
+        let tail_insert = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, tail_src, inv_shift);
+        let tail_ptr = writer.id();
         writer.op(
-            OP_FUNCTION_CALL,
-            &[self.void_type, out, sub2_fn, hw, hb, half_val, self.true_id],
+            OP_CONVERT_U_TO_PTR,
+            &[self.value_pointer, tail_ptr, tail_addr],
         );
-        writer.op(OP_BRANCH, &[loop_cont]);
-
-        writer.op(OP_LABEL, &[loop_cont]);
-        writer.op(OP_IADD, &[u, j_next, j, self.one]);
-        writer.op(OP_IADD, &[self.u64_type, half_addr_next, half_addr, two64]);
-        writer.op(OP_BRANCH, &[loop_header]);
-
-        writer.op(OP_LABEL, &[loop_merge]);
+        emit_cas_rmw(
+            writer,
+            u,
+            b,
+            tail_ptr,
+            mid_merge,
+            tail_keep,
+            tail_insert,
+            scope,
+            semantics,
+        );
         writer.op(OP_BRANCH, &[merge]);
 
         writer.op(OP_LABEL, &[merge]);
@@ -1832,11 +1866,15 @@ impl StageEmit<'_> {
             offset,
             what: "subword store helper",
         })?;
-        let half_store_fn = self
-            .unaligned_half_store_fn
+        let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subword store helper",
+        })?;
+        let wide_store_fn = self
+            .unaligned_wide_store_fn
             .ok_or(ShaderError::Unsupported {
                 offset,
-                what: "unaligned half store helper",
+                what: "unaligned wide store helper",
             })?;
         let out1 = writer.id();
         writer.op(
@@ -1851,6 +1889,19 @@ impl StageEmit<'_> {
                 allow_1,
             ],
         );
+        let out2 = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[
+                self.void_type,
+                out2,
+                sub2_fn,
+                word0,
+                byte_in_word,
+                dwords[0],
+                allow_2,
+            ],
+        );
         let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
         let is_aligned_byte = writer.id();
         writer.op(
@@ -1859,28 +1910,25 @@ impl StageEmit<'_> {
         );
         let unaligned_dw = self.logical_and(writer, not_subword, is_unaligned_byte);
         let unaligned_4b_allow = self.logical_and(writer, store_allowed, unaligned_dw);
-        let half_store_allow = self.logical_or(writer, allow_2, unaligned_4b_allow);
         let has_8b = self.compare(
             writer,
             OP_U_GREATER_THAN_EQUAL,
             texel_bytes,
             self.k(8, offset)?,
         );
-        let unaligned_count =
-            self.select(writer, u, has_8b, self.k(4, offset)?, self.k(2, offset)?);
-        let half_count = self.select(writer, u, allow_2, self.one, unaligned_count);
-        let out2 = writer.id();
+        let out_wide = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
             &[
                 self.void_type,
-                out2,
-                half_store_fn,
-                address,
+                out_wide,
+                wide_store_fn,
+                word0,
+                byte_in_word,
                 dwords[0],
                 dwords[1],
-                half_count,
-                half_store_allow,
+                has_8b,
+                unaligned_4b_allow,
             ],
         );
 

@@ -3154,9 +3154,12 @@ fn subword_aligned_4b_and_8b_formats_static_and_runtime_match_reference() {
 }
 
 #[test]
-fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
-    fn check_single_sub2_loop(label: &str, m: &SpirvModule, expected_sites: usize) {
-        let insts = instructions(&m.words);
+fn unaligned_wide_store_is_flat_two_cas_without_nested_loops() {
+    const OP_STORE_INSN: u32 = 62;
+    const OP_LABEL_INSN: u32 = 248;
+
+    fn split_funcs(words: &[u32]) -> (Vec<(u32, &[u32])>, Vec<(u32, Vec<(u32, Vec<u32>)>)>) {
+        let insts = instructions(words);
         let mut funcs: Vec<(u32, Vec<(u32, Vec<u32>)>)> = Vec::new();
         let mut cur_id = None;
         let mut cur_body = Vec::new();
@@ -3174,8 +3177,16 @@ fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
                 funcs.push((id, std::mem::take(&mut cur_body)));
             }
         }
-        // `sub2_fn` is the 4-param `subword_store_helper` with 3 CAS loops
-        // (1 same-dword + 2 cross-dword).
+        (insts, funcs)
+    }
+
+    fn check_flat_wide_helper(
+        label: &str,
+        m: &SpirvModule,
+        expected_sites: usize,
+        expect_sub2: bool,
+    ) {
+        let (insts, funcs) = split_funcs(&m.words);
         let sub2_ids: Vec<u32> = funcs
             .iter()
             .filter(|(_, body)| {
@@ -3188,62 +3199,128 @@ fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
             })
             .map(|(id, _)| *id)
             .collect();
-        assert_eq!(
-            sub2_ids.len(),
-            1,
-            "{label}: expected one 16-bit store helper"
-        );
-        let sub2_id = sub2_ids[0];
+        if expect_sub2 {
+            assert_eq!(
+                sub2_ids.len(),
+                1,
+                "{label}: expected one 16-bit store helper"
+            );
+        } else {
+            assert!(
+                sub2_ids.is_empty(),
+                "{label}: static 4B/8B unaligned store must not emit subword_store_helper"
+            );
+        }
 
-        // `unaligned_half_store_helper` is the 5-param void function with both
-        // `OpSelectionMerge` and `OpLoopMerge`.
-        let loop_helpers: Vec<(u32, &[(u32, Vec<u32>)])> = funcs
+        // `unaligned_wide_store_helper` is the 6-param void function.
+        let wide_helpers: Vec<(u32, &[(u32, Vec<u32>)])> = funcs
             .iter()
             .filter(|(_, body)| {
                 let params = body.iter().filter(|(op, _)| *op == 55).count();
                 let has_sel = body.iter().any(|(op, _)| *op == OP_SELECTION_MERGE);
                 let has_loop = body.iter().any(|(op, _)| *op == OP_LOOP_MERGE);
-                params == 5 && has_sel && has_loop
+                params == 6 && has_sel && has_loop
             })
             .map(|(id, body)| (*id, body.as_slice()))
             .collect();
         assert_eq!(
-            loop_helpers.len(),
+            wide_helpers.len(),
             1,
-            "{label}: expected one unaligned half-store loop helper"
+            "{label}: expected one unaligned_wide_store_helper"
         );
-        let (helper_id, helper_body) = loop_helpers[0];
+        let (helper_id, helper_body) = wide_helpers[0];
 
-        let helper_sub2_calls = helper_body
+        let helper_calls = helper_body
             .iter()
-            .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops[2] == sub2_id)
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
             .count();
         assert_eq!(
-            helper_sub2_calls, 1,
-            "{label}: loop helper must call sub2_fn exactly once"
+            helper_calls, 0,
+            "{label}: unaligned_wide_store_helper must make zero OpFunctionCalls"
         );
 
-        let total_sub2_calls = insts
+        let loop_merges: Vec<u32> = helper_body
             .iter()
-            .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops[2] == sub2_id)
+            .filter(|(op, _)| *op == OP_LOOP_MERGE)
+            .map(|(_, ops)| ops[0])
+            .collect();
+        assert_eq!(
+            loop_merges.len(),
+            2,
+            "{label}: unaligned_wide_store_helper must have exactly 2 flat OpLoopMerges"
+        );
+
+        let cas_count = helper_body
+            .iter()
+            .filter(|(op, _)| *op == OP_ATOMIC_COMPARE_EXCHANGE)
             .count();
         assert_eq!(
-            total_sub2_calls, 1,
-            "{label}: sub2_fn must be called only once across the entire module"
+            cas_count, 2,
+            "{label}: unaligned_wide_store_helper must have exactly 2 atomic CAS ops"
         );
 
-        let main_helper_calls = funcs
+        let store_count = helper_body
+            .iter()
+            .filter(|(op, _)| *op == OP_STORE_INSN)
+            .count();
+        assert_eq!(
+            store_count, 1,
+            "{label}: unaligned_wide_store_helper must have 1 aligned OpStore for middle dword"
+        );
+
+        // Verify loops are strictly sequential (zero nesting): no OpLoopMerge
+        // appears while inside another loop's [header, merge) region.
+        let mut active_merge: Option<u32> = None;
+        for (op, ops) in helper_body {
+            if *op == OP_LABEL_INSN && active_merge == Some(ops[0]) {
+                active_merge = None;
+            }
+            if *op == OP_LOOP_MERGE {
+                assert!(
+                    active_merge.is_none(),
+                    "{label}: detected nested OpLoopMerge inside unaligned_wide_store_helper"
+                );
+                active_merge = Some(ops[0]);
+            }
+        }
+        assert!(
+            active_merge.is_none(),
+            "{label}: unclosed loop merge in unaligned_wide_store_helper"
+        );
+
+        let main_body = &funcs
             .iter()
             .find(|(_, body)| body.iter().filter(|(op, _)| *op == 55).count() == 0)
             .expect("main")
-            .1
+            .1;
+        let main_wide_calls = main_body
             .iter()
             .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops[2] == helper_id)
             .count();
         assert_eq!(
-            main_helper_calls, expected_sites,
-            "{label}: main must invoke the loop helper once per store site"
+            main_wide_calls, expected_sites,
+            "{label}: main must invoke unaligned_wide_store_helper once per store site"
         );
+
+        if let Some(&sub2_id) = sub2_ids.first() {
+            let main_sub2_calls = main_body
+                .iter()
+                .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops[2] == sub2_id)
+                .count();
+            assert_eq!(
+                main_sub2_calls, expected_sites,
+                "{label}: main must call sub2_fn directly once per runtime store site"
+            );
+            let total_sub2_calls = insts
+                .iter()
+                .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops[2] == sub2_id)
+                .count();
+            assert_eq!(
+                total_sub2_calls, expected_sites,
+                "{label}: sub2_fn must only be called directly from main"
+            );
+        }
+        println!("{label}: {} words", m.words.len());
     }
 
     // Multi-site runtime-format store shader.
@@ -3258,13 +3335,15 @@ fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
         rt_words.extend(inst);
     }
     rt_words.push(S_ENDPGM);
-    let rt_mod = module("rt_store_loop_compact", &rt_words);
-    check_single_sub2_loop("rt_store_16_sites", &rt_mod, SITES);
+    let rt_mod = module("rt_store_wide_compact", &rt_words);
+    check_flat_wide_helper("rt_store_16_sites", &rt_mod, SITES, true);
 
-    // Static unaligned 4B (code 23, R16G16_UNORM) and 8B (code 66, R16G16B16A16_SNORM).
+    // Static unaligned 4B (code 23, R16G16_UNORM; code 56, R8G8B8A8_UNORM)
+    // and 8B (code 66, R16G16B16A16_SNORM).
     for (code, comps, label) in [
-        (23u32, 2u32, "tbuffer_unaligned_4b"),
-        (66, 4, "tbuffer_unaligned_8b"),
+        (23u32, 2u32, "tbuffer_unaligned_4b_16x2"),
+        (56, 4, "tbuffer_unaligned_4b_8x4"),
+        (66, 4, "tbuffer_unaligned_8b_16x4"),
     ] {
         let mut w = vec![vop1(1, 1, 2)];
         for i in 0..comps {
@@ -3273,7 +3352,91 @@ fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
         w.extend(mtbuf(4 + comps - 1, code, 2, 1, 4, false, true));
         w.push(S_ENDPGM);
         let m = module(label, &w);
-        check_single_sub2_loop(label, &m, 1);
+        check_flat_wide_helper(label, &m, 1, false);
+    }
+}
+
+#[test]
+fn unaligned_wide_and_subword_stores_preserve_neighbors_at_all_offsets() {
+    let all_fmts = formats();
+    let cases: &[(u8, u32, &[u16], [u32; 4])] = &[
+        // 4B 1B-aligned: all offsets 0..=3
+        (56, 4, &[0, 1, 2, 3], [0x11, 0x55, 0xAA, 0xEE]), // R8G8B8A8_UNORM
+        // 4B 2B-aligned: offsets 0, 2
+        (23, 2, &[0, 2], [0x1234, 0xABCD, 0, 0]), // R16G16_UNORM
+        // 8B 2B-aligned: offsets 0, 2
+        (66, 4, &[0, 2], [0x7FFF, 0x8000, 0x2468, 0xDB97]), // R16G16B16A16_SNORM
+        // 2B 1B-aligned subword: all offsets 0..=3 (including cross-dword offset 3)
+        (14, 2, &[0, 1, 2, 3], [0x3C, 0xC3, 0, 0]), // R8G8_UNORM
+    ];
+
+    let st_store_prog = |code: u8, comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)];
+        for i in 0..comps {
+            w.push(vop1(1, 2 + i, 8 + i));
+        }
+        let mut inst = mtbuf(4 + comps - 1, u32::from(code), 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(S_ENDPGM);
+        w
+    };
+    let rt_store_prog = |comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)];
+        for i in 0..comps {
+            w.push(vop1(1, 2 + i, 8 + i));
+        }
+        let mut inst = mubuf_format(4 + comps - 1, 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(S_ENDPGM);
+        w
+    };
+
+    const BASE_OFF: u16 = 4;
+    const BUF_LEN: usize = 24;
+    for &(code, comps, offsets, fields) in cases {
+        let fmt = *all_fmts.iter().find(|f| f.code == code).expect("format");
+        let values: Vec<u32> = fields[..comps as usize]
+            .iter()
+            .map(|&f| reference_load(fmt, f))
+            .collect();
+        let roundtrip: Vec<u32> = values.iter().map(|&v| reference_store(fmt, v)).collect();
+        let written = texel_bytes(fmt, &roundtrip);
+
+        for &off in offsets {
+            let imm = BASE_OFF + off;
+            let st_mod = module(
+                &format!("wide_st_{code}_{off}"),
+                &st_store_prog(code, comps, imm),
+            );
+            let rt_mod = module(&format!("wide_rt_{code}_{off}"), &rt_store_prog(comps, imm));
+
+            let st_desc = vsharp(0, BUF_LEN as u32);
+            let mut rt_desc = vsharp(0, BUF_LEN as u32);
+            rt_desc[3] = (u32::from(code) << 12) | 0xFAC;
+
+            let mut expected = vec![FILL; BUF_LEN];
+            let start = imm as usize;
+            expected[start..start + written.len()].copy_from_slice(&written);
+
+            for (tag, m, desc) in [("static", &st_mod, st_desc), ("runtime", &rt_mod, rt_desc)] {
+                let mut mem = BTreeMap::new();
+                put_bytes(&mut mem, BUF, &vec![FILL; BUF_LEN]);
+                let mut push = vec![0u32; 12];
+                push[0..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+                push[4..8].copy_from_slice(&desc);
+                for (c_idx, &val) in values.iter().enumerate() {
+                    push[8 + c_idx] = val;
+                }
+                eval_spirv(&m.words, &push, &mut mem);
+                assert_eq!(
+                    get_bytes(&mem, BUF, BUF_LEN),
+                    expected,
+                    "{tag} store code {code} offset {off} corrupted neighbor bytes"
+                );
+            }
+        }
     }
 }
 
