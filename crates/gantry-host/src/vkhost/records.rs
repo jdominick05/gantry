@@ -602,36 +602,41 @@ impl VkHost {
         let memory = heap_memory(entry);
         let mut replaced_samplers = Vec::new();
         let mut written = Ok(());
-        for (first, start, end) in run_spans {
-            let run_records = &records[start..end];
-            let run_named = &named[start..end];
-            written = written.and(write_records(entry, first, run_records));
-            // (RFC 0013 section 8.4) Each record now names the slot its T#
-            // holds, or none, so a release scrubs exactly what names it.
-            if let Some(set) = set.as_deref_mut() {
-                entry.store_with(first, run_records.iter().copied(), |slot, old| {
-                    let old_tex = if let Some(old) = old {
-                        if let Some(sampler) = old.sampler_slot() {
+        if let Some(set) = set.as_deref_mut() {
+            if !entry.desc.kind.is_sampler() {
+                let mut batch = set.begin_heap_records(heap, memory);
+                for (first, start, end) in run_spans {
+                    let run_records = &records[start..end];
+                    let run_named = &named[start..end];
+                    written = written.and(write_records(entry, first, run_records));
+                    // (RFC 0013 section 8.4) Each record now names the slot its T#
+                    // holds, or none, so a release scrubs exactly what names it.
+                    entry.store_with(first, run_records.iter().copied(), |slot, old| {
+                        let old_tex = if let Some(old) = old {
+                            if let Some(sampler) = old.sampler_slot() {
+                                replaced_samplers.push(sampler);
+                            }
+                            matches!(old.names, Names::Texture(_))
+                        } else {
+                            false
+                        };
+                        let new_slot = run_named[(slot - first) as usize];
+                        if old_tex || new_slot.is_some() {
+                            batch.set(slot, new_slot);
+                        }
+                    });
+                }
+            } else {
+                for (first, start, end) in run_spans {
+                    let run_records = &records[start..end];
+                    written = written.and(write_records(entry, first, run_records));
+                    entry.store_with(first, run_records.iter().copied(), |_, old| {
+                        if let Some(sampler) = old.and_then(|r| r.sampler_slot()) {
                             replaced_samplers.push(sampler);
                         }
-                        matches!(old.names, Names::Texture(_))
-                    } else {
-                        false
-                    };
-                    let new_slot = run_named[(slot - first) as usize];
-                    if old_tex || new_slot.is_some() {
-                        set.note_record(heap, slot, new_slot, memory);
-                    }
-                });
-            } else {
-                entry.store_with(first, run_records.iter().copied(), |_, old| {
-                    if let Some(sampler) = old.and_then(|r| r.sampler_slot()) {
-                        replaced_samplers.push(sampler);
-                    }
-                });
+                    });
+                }
             }
-        }
-        if let Some(set) = set.as_deref_mut() {
             set.retire(
                 device,
                 replaced_samplers.into_iter().map(SetSlot::Record),
@@ -640,6 +645,16 @@ impl VkHost {
             );
             if set.has_retired() {
                 self.note_other_retired(completed.saturating_add(1));
+            }
+        } else {
+            for (first, start, end) in run_spans {
+                let run_records = &records[start..end];
+                written = written.and(write_records(entry, first, run_records));
+                entry.store_with(first, run_records.iter().copied(), |_, old| {
+                    if let Some(sampler) = old.and_then(|r| r.sampler_slot()) {
+                        replaced_samplers.push(sampler);
+                    }
+                });
             }
         }
         written
@@ -923,22 +938,35 @@ impl VkHost {
             // slot that was released, and may name another view now: it is
             // copied as an unwritten record. The rest keep the slot they name.
             let mut named = Vec::with_capacity(records.len());
-            for (at, record) in records.iter_mut().enumerate() {
-                let slot = set
-                    .as_deref()
-                    .and_then(|set| set.record_slot(src.heap, src.first + at as u32));
-                if slot.is_none()
-                    && matches!(
+            if let Some(set) = set.as_deref() {
+                let src_view = set.heap_records(src.heap);
+                for (at, record) in records.iter_mut().enumerate() {
+                    let slot = src_view.slot_of(src.first + at as u32);
+                    if slot.is_none()
+                        && matches!(
+                            record,
+                            Some(Record {
+                                names: Names::Texture(_),
+                                ..
+                            })
+                        )
+                    {
+                        *record = None;
+                    }
+                    named.push(slot);
+                }
+            } else {
+                for record in records.iter_mut() {
+                    if matches!(
                         record,
                         Some(Record {
                             names: Names::Texture(_),
                             ..
                         })
-                    )
-                {
-                    *record = None;
+                    ) {
+                        *record = None;
+                    }
                 }
-                named.push(slot);
             }
             // A copied S# keeps its source's slot, with one more use; the
             // source record still holds one, so the slot is live.
@@ -955,9 +983,12 @@ impl VkHost {
                 }
             });
             if let Some(set) = set.as_deref_mut() {
-                let memory = heap_memory(entry);
-                for (at, slot) in named.into_iter().enumerate() {
-                    set.note_record(dst.heap, dst.first + at as u32, slot, memory);
+                if !entry.desc.kind.is_sampler() {
+                    let memory = heap_memory(entry);
+                    let mut batch = set.begin_heap_records(dst.heap, memory);
+                    for (at, slot) in named.into_iter().enumerate() {
+                        batch.set(dst.first + at as u32, slot);
+                    }
                 }
             }
         }

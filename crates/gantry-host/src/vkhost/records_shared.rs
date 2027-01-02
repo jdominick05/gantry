@@ -529,6 +529,9 @@ impl VkHost {
             || ranges.iter().any(|range| blocks.has_non_buffer(range));
         let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
         let memory = set.is_some().then(|| heap_memory(entry)).flatten();
+        let mut batch = set
+            .as_deref_mut()
+            .map(|set| set.begin_heap_records(heap, memory));
         let mut written = Ok(());
         for (first, start, end) in prepared.spans {
             if start == end {
@@ -537,7 +540,7 @@ impl VkHost {
             let run_records = &prepared.records[start..end];
             let run_named = &prepared.named[start..end];
             written = written.and(write_records(entry, first, run_records));
-            if let Some(set) = set.as_deref_mut() {
+            if let Some(batch) = batch.as_mut() {
                 blocks.store_with(heap, first, run_records, |slot, old| {
                     let new_slot = run_named[(slot - first) as usize];
                     if new_slot.is_some()
@@ -549,7 +552,7 @@ impl VkHost {
                             })
                         )
                     {
-                        set.note_record(heap, slot, new_slot, memory);
+                        batch.set(slot, new_slot);
                     }
                 });
             } else {
@@ -602,28 +605,44 @@ impl VkHost {
             // (RFC 0013 section 8.4) A T# the scrub no longer knows names a
             // slot that was released: it is copied as an unwritten record.
             let mut named = Vec::with_capacity(records.len());
-            for (at, record) in (src.first..).zip(&mut records) {
-                let slot = set.as_deref().and_then(|set| set.record_slot(src.heap, at));
-                if slot.is_none()
-                    && matches!(
+            if let Some(set) = set.as_deref() {
+                let src_view = set.heap_records(src.heap);
+                for (at, record) in (src.first..).zip(&mut records) {
+                    let slot = src_view.slot_of(at);
+                    if slot.is_none()
+                        && matches!(
+                            record,
+                            Some(Record {
+                                names: Names::Texture(_),
+                                ..
+                            })
+                        )
+                    {
+                        *record = None;
+                    }
+                    named.push(slot);
+                }
+            } else {
+                for record in &mut records {
+                    if matches!(
                         record,
                         Some(Record {
                             names: Names::Texture(_),
                             ..
                         })
-                    )
-                {
-                    *record = None;
+                    ) {
+                        *record = None;
+                    }
                 }
-                named.push(slot);
             }
             let entry = heaps.get(dst.heap)?;
             blocks.store(dst.heap, dst.first, &records);
             written = written.and(write_records(entry, dst.first, &records));
             if let Some(set) = set.as_deref_mut() {
                 let memory = heap_memory(entry);
+                let mut batch = set.begin_heap_records(dst.heap, memory);
                 for (slot, image) in (dst.first..).zip(named) {
-                    set.note_record(dst.heap, slot, image, memory);
+                    batch.set(slot, image);
                 }
             }
         }
